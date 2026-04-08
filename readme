@@ -1,0 +1,246 @@
+# Real-Time Object Detection Using YOLOv8
+### Deep Learning Project — Complete Setup & Run Guide
+
+---
+
+## Project Structure
+
+```
+yolo_project/
+├── detect.py          # Main detection script (webcam / video)
+├── evaluate.py        # FPS + confidence stats
+├── requirements.txt   # Python dependencies
+└── README.md          # This file
+```
+
+---
+
+## Step 1 — Install Python 3.10+
+
+1. Go to https://www.python.org/downloads/
+2. Download **Python 3.11** (recommended)
+3. During installation, **check "Add Python to PATH"** ← very important
+4. Verify in terminal:
+   ```
+   python --version
+   ```
+   You should see `Python 3.11.x`
+
+---
+
+## Step 2 — Install VS Code + Python Extension
+
+1. Download VS Code: https://code.visualstudio.com/
+2. Open VS Code → go to Extensions (Ctrl+Shift+X)
+3. Search **"Python"** → install the Microsoft Python extension
+4. Search **"Pylance"** → install it too
+
+---
+
+## Step 3 — Open the Project in VS Code
+
+1. Open VS Code
+2. File → Open Folder → select your `yolo_project` folder
+3. Open the integrated terminal: **Terminal → New Terminal** (or Ctrl+`)
+
+---
+
+## Step 4 — Create a Virtual Environment
+
+In the VS Code terminal, run:
+
+```bash
+python -m venv venv
+```
+
+Then activate it:
+
+**Windows:**
+```bash
+venv\Scripts\activate
+```
+
+**Mac/Linux:**
+```bash
+source venv/bin/activate
+```
+
+You'll see `(venv)` appear at the start of the terminal prompt — that means it's active.
+
+> **VS Code tip:** After creating the venv, press Ctrl+Shift+P → type "Python: Select Interpreter" → choose the one inside your `venv` folder.
+
+---
+
+## Step 5 — Install Dependencies
+
+With the venv active, run:
+
+```bash
+pip install -r requirements.txt
+```
+
+This installs:
+- `ultralytics` — YOLOv8 framework (includes PyTorch download)
+- `opencv-python` — video capture and drawing
+- `numpy` — array math
+- `matplotlib` — optional plotting
+
+> **Note (CPU-only laptop):** The above installs the CPU version of PyTorch automatically. Detection will run at ~5–15 FPS, which is perfectly fine for this project.
+
+> **Note (NVIDIA GPU):** After the above install, also run:
+> ```
+> pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+> ```
+
+---
+
+## Step 6 — Download the YOLO Model
+
+YOLOv8 downloads the model automatically on first run, but you can also do it manually:
+
+```python
+from ultralytics import YOLO
+model = YOLO("yolov8n.pt")   # 'n' = nano, fastest for CPU
+```
+
+Model sizes (choose based on your hardware):
+
+| Model      | Size  | Speed (CPU) | Accuracy |
+|------------|-------|-------------|----------|
+| yolov8n.pt | 6 MB  | ~10-15 FPS  | Good     |
+| yolov8s.pt | 22 MB | ~5-8 FPS    | Better   |
+| yolov8m.pt | 52 MB | ~2-4 FPS    | Best     |
+
+**For a laptop without GPU → use `yolov8n.pt` (nano)**
+
+---
+
+## Step 7 — Run Real-Time Detection
+
+### Using your webcam:
+```bash
+python detect.py
+```
+
+---
+
+## Web Demo (for evaluator)
+
+This project includes a small website to demo detection in a browser:
+
+- **Live webcam stream** (YOLO inference on frames)
+- **Image upload** (single-image inference + downloadable result)
+
+### Install deps
+
+Activate your venv, then:
+
+```bash
+pip install -r requirements.txt
+```
+
+### Run the website
+
+```bash
+python app.py
+```
+
+Open `http://127.0.0.1:5000/` in your browser.
+
+**Tip:** If the webcam stream doesn’t start, close other apps using the camera (Zoom/Teams/Camera app).
+
+### Using a video file:
+```bash
+python detect.py --source your_video.mp4
+```
+
+### Save the output:
+```bash
+python detect.py --source your_video.mp4 --save
+```
+
+### Adjust confidence threshold (0.0 to 1.0):
+```bash
+python detect.py --conf 0.5
+```
+
+### Controls while running:
+- Press **`q`** to quit
+- Press **`s`** to save a screenshot
+
+---
+
+## Step 8 — Run Evaluation
+
+To measure FPS, detection counts, and confidence scores:
+
+```bash
+python evaluate.py
+```
+
+On a video:
+```bash
+python evaluate.py --source your_video.mp4 --max_frames 500
+```
+
+This prints a summary table showing:
+- Average / Min / Max FPS
+- Average detections per frame
+- Confidence score statistics
+
+---
+
+## What the Code Does (Explained Simply)
+
+```
+Webcam frame
+    ↓
+Resize to 640×640 pixels (YOLO's input size)
+    ↓
+Pass through YOLOv8 neural network (80 object classes from COCO)
+    ↓
+Network outputs: bounding boxes + class labels + confidence scores
+    ↓
+Non-Maximum Suppression (NMS) removes overlapping duplicate boxes
+    ↓
+Draw results on frame → display with FPS counter
+```
+
+---
+
+## Deep Learning Concepts This Demonstrates
+
+| Concept | Where you see it |
+|---------|-----------------|
+| CNN feature extraction | Inside the YOLOv8 backbone |
+| Transfer learning | Using `yolov8n.pt` (pretrained on COCO) |
+| Bounding box regression | The box coordinates predicted per object |
+| Confidence scores | The % shown next to each label |
+| Non-Maximum Suppression | Removes duplicate detections |
+| Real-time inference | FPS counter on screen |
+
+---
+
+## Troubleshooting
+
+**"ModuleNotFoundError: No module named 'ultralytics'"**
+→ Make sure your venv is activated (`venv\Scripts\activate`) before running pip install
+
+**Webcam not opening / black screen**
+→ Try `python detect.py --source 1` or `--source 2` to use a different camera index
+
+**Very low FPS (< 3)**
+→ Switch to the nano model: `python detect.py --model yolov8n.pt`
+
+**pip install fails with SSL error**
+→ Run: `pip install --trusted-host pypi.org --trusted-host files.pythonhosted.org -r requirements.txt`
+
+---
+
+## References
+
+1. Redmon et al. — *You Only Look Once: Unified, Real-Time Object Detection*
+2. Ultralytics YOLOv8 Docs: https://docs.ultralytics.com
+3. COCO Dataset: https://cocodataset.org
+4. OpenCV Docs: https://docs.opencv.org
+5. PyTorch Docs: https://pytorch.org/docs

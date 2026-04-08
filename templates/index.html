@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ title }}</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="bg"></div>
+    <header class="header">
+      <div class="container">
+        <div class="brand">
+          <div class="logo">YOLO</div>
+          <div>
+            <div class="title">{{ title }}</div>
+            <div class="subtitle">Live webcam + image upload demo</div>
+          </div>
+        </div>
+
+        <div class="pill">
+          <span class="dot"></span>
+          <span id="healthText">Checking…</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="container main">
+      <section class="grid">
+        <div class="card">
+          <div class="cardHead">
+            <h2>Live webcam</h2>
+            <p>Real-time object detection streamed to your browser.</p>
+          </div>
+
+          <div class="controls">
+            <label class="field">
+              <span>Camera source</span>
+              <input id="source" type="number" value="0" min="0" step="1" />
+            </label>
+
+            <label class="field">
+              <span>Model</span>
+              <select id="model">
+                <option value="yolov8n.pt" selected>yolov8n (fast)</option>
+                <option value="yolov8s.pt">yolov8s (better)</option>
+                <option value="yolov8m.pt">yolov8m (best)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Confidence: <b id="confLabel">0.40</b></span>
+              <input id="conf" type="range" min="0" max="1" step="0.01" value="0.4" />
+            </label>
+
+            <div class="row">
+              <button id="startBtn" class="btn primary">Start stream</button>
+              <button id="stopBtn" class="btn" disabled>Stop</button>
+            </div>
+          </div>
+
+          <div class="viewer">
+            <div class="viewerTop">
+              <div class="badge">MJPEG</div>
+              <div class="hint">If camera is busy, close other apps using it.</div>
+            </div>
+            <div class="frame">
+              <img id="streamImg" alt="Live stream will appear here" />
+              <div id="streamPlaceholder" class="placeholder">
+                Click <b>Start stream</b> to begin.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="cardHead">
+            <h2>Upload an image</h2>
+            <p>Run YOLO once and download/preview the annotated result.</p>
+          </div>
+
+          <form id="uploadForm" class="controls" enctype="multipart/form-data">
+            <label class="fileDrop" id="fileDrop">
+              <input id="imageFile" name="image" type="file" accept="image/*" />
+              <div class="fileDropInner">
+                <div class="fileIcon">⬆</div>
+                <div>
+                  <div class="fileTitle">Drop an image or click to browse</div>
+                  <div class="fileMeta">JPG/PNG supported</div>
+                </div>
+              </div>
+            </label>
+
+            <div class="row">
+              <button id="runBtn" class="btn primary" type="submit" disabled>
+                Run detection
+              </button>
+              <a id="downloadLink" class="btn" href="#" download="detected.jpg" style="display:none;">
+                Download result
+              </a>
+            </div>
+          </form>
+
+          <div class="viewer">
+            <div class="viewerTop">
+              <div class="badge">Result</div>
+              <div id="uploadStatus" class="hint"></div>
+            </div>
+            <div class="frame">
+              <img id="resultImg" alt="Detection result preview" />
+              <div id="resultPlaceholder" class="placeholder">
+                Choose an image to preview results.
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="footer">
+        <div class="footerCard">
+          <div class="footerTitle">Demo tips for your evaluator</div>
+          <ul class="footerList">
+            <li>Try different confidence thresholds to show precision vs recall behavior.</li>
+            <li>Switch models (n/s/m) to show speed/accuracy trade-offs.</li>
+            <li>Use a crowded scene to show multi-object detection.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+
+      const healthText = $("healthText");
+      const conf = $("conf");
+      const confLabel = $("confLabel");
+      const source = $("source");
+      const model = $("model");
+      const startBtn = $("startBtn");
+      const stopBtn = $("stopBtn");
+      const streamImg = $("streamImg");
+      const streamPlaceholder = $("streamPlaceholder");
+
+      const imageFile = $("imageFile");
+      const runBtn = $("runBtn");
+      const uploadForm = $("uploadForm");
+      const uploadStatus = $("uploadStatus");
+      const resultImg = $("resultImg");
+      const resultPlaceholder = $("resultPlaceholder");
+      const downloadLink = $("downloadLink");
+
+      conf.addEventListener("input", () => {
+        confLabel.textContent = Number(conf.value).toFixed(2);
+      });
+
+      async function checkHealth() {
+        try {
+          const res = await fetch("/health", { cache: "no-store" });
+          const data = await res.json();
+          healthText.textContent = data.ok ? "Server online" : "Server error";
+        } catch (e) {
+          healthText.textContent = "Server offline";
+        }
+      }
+      checkHealth();
+      setInterval(checkHealth, 5000);
+
+      function streamUrl() {
+        const params = new URLSearchParams({
+          source: String(source.value || 0),
+          model: String(model.value || "yolov8n.pt"),
+          conf: String(conf.value || 0.4),
+          t: String(Date.now()), // cache-bust
+        });
+        return `/video-feed?${params.toString()}`;
+      }
+
+      function startStream() {
+        streamPlaceholder.style.display = "none";
+        streamImg.style.display = "block";
+        streamImg.src = streamUrl();
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+      }
+
+      function stopStream() {
+        streamImg.src = "";
+        streamImg.style.display = "none";
+        streamPlaceholder.style.display = "flex";
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+      }
+
+      startBtn.addEventListener("click", startStream);
+      stopBtn.addEventListener("click", stopStream);
+
+      imageFile.addEventListener("change", () => {
+        runBtn.disabled = !imageFile.files || imageFile.files.length === 0;
+        uploadStatus.textContent = "";
+        downloadLink.style.display = "none";
+        if (imageFile.files && imageFile.files[0]) {
+          resultPlaceholder.style.display = "none";
+          resultImg.style.display = "block";
+          resultImg.src = URL.createObjectURL(imageFile.files[0]);
+        } else {
+          resultImg.src = "";
+          resultImg.style.display = "none";
+          resultPlaceholder.style.display = "flex";
+        }
+      });
+
+      uploadForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!imageFile.files || imageFile.files.length === 0) return;
+
+        runBtn.disabled = true;
+        uploadStatus.textContent = "Running detection…";
+        downloadLink.style.display = "none";
+
+        const fd = new FormData();
+        fd.append("image", imageFile.files[0]);
+        fd.append("conf", String(conf.value || 0.4));
+        fd.append("model", String(model.value || "yolov8n.pt"));
+
+        try {
+          const res = await fetch("/api/detect-image", { method: "POST", body: fd });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({ error: "Unknown error" }));
+            throw new Error(err.error || "Request failed");
+          }
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          resultImg.src = url;
+          downloadLink.href = url;
+          downloadLink.style.display = "inline-flex";
+          uploadStatus.textContent = "Done.";
+        } catch (err) {
+          uploadStatus.textContent = String(err.message || err);
+        } finally {
+          runBtn.disabled = false;
+        }
+      });
+    </script>
+  </body>
+</html>
+

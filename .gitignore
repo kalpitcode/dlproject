@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+*.pyc
+
+# local artifacts
+.mediapipe_models/
+*.pt
+*.jpg
+*.jpeg
+*.png
+*.mp4
+
