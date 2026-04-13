@@ -1,3 +1,13 @@
+---
+title: Yolo Object Detector
+emoji: 🌍
+colorFrom: yellow
+colorTo: red
+sdk: docker
+pinned: false
+license: openrail
+---
+
 # YOLOv8 AI Object Detection (Evaluator Demo)
 
 Real-time object detection project built with **YOLOv8**, with:
