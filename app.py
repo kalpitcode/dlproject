@@ -60,6 +60,48 @@ class ModelStore:
 app = Flask(__name__)
 models = ModelStore()
 
+try:
+    from fer import FER
+    emotion_detector = FER(mtcnn=True)
+except Exception as e:
+    print(f"WARN: Emotion detector not loaded: {e}")
+    emotion_detector = None
+
+EMOTION_COLORS = {
+    "happy":    (0, 220, 100),
+    "sad":      (200, 80, 80),
+    "angry":    (0, 60, 220),
+    "surprise": (0, 200, 220),
+    "fear":     (180, 0, 180),
+    "disgust":  (50, 160, 50),
+    "neutral":  (160, 160, 160),
+}
+
+def run_emotion_detection(frame, detector):
+    results = []
+    if detector is None: return results
+    try:
+        detected = detector.detect_emotions(frame)
+        for face in detected:
+            box = face["box"]
+            emotions = face["emotions"]
+            top_emotion = max(emotions, key=emotions.get)
+            score = emotions[top_emotion]
+            results.append((box[0], box[1], box[2], box[3], top_emotion, score))
+    except Exception:
+        pass
+    return results
+
+def draw_emotions(frame, emotion_results):
+    for (x, y, w, h, emotion, score) in emotion_results:
+        color = EMOTION_COLORS.get(emotion, (200, 200, 200))
+        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+        label = f"{emotion} ({score:.0%})"
+        cv2.rectangle(frame, (x, y - 26), (x + len(label) * 11, y), color, -1)
+        cv2.putText(frame, label, (x + 4, y - 7),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+    return frame
+
 
 @app.get("/")
 def index():
@@ -94,9 +136,21 @@ def detect_image():
     annotated = results[0].plot()
 
     n_objects = int(len(results[0].boxes))
+
+    use_emotion = request.form.get("emotion") == "true"
+    n_faces = 0
+    if use_emotion and emotion_detector is not None:
+        emotion_results = run_emotion_detection(img, emotion_detector)
+        annotated = draw_emotions(annotated, emotion_results)
+        n_faces = len(emotion_results)
+
+    title_text = f"Objects: {n_objects}  conf>={conf:.2f}"
+    if use_emotion:
+        title_text += f"  Faces: {n_faces}"
+
     cv2.putText(
         annotated,
-        f"Objects: {n_objects}  conf>={conf:.2f}",
+        title_text,
         (10, 30),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.9,

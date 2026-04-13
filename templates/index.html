@@ -97,6 +97,11 @@
               </div>
             </label>
 
+            <label class="field" style="margin-top: 15px; flex-direction: row; align-items: center; justify-content: flex-start; gap: 10px;">
+              <input type="checkbox" id="emotionCheck" style="width: auto; transform: scale(1.2);" />
+              <span style="margin: 0; font-weight: 500;">Enable Emotion Detection (Faces)</span>
+            </label>
+
             <div class="row">
               <button id="runBtn" class="btn primary" type="submit" disabled>
                 Run detection
@@ -227,6 +232,11 @@
         fd.append("image", imageFile.files[0]);
         fd.append("conf", String(conf.value || 0.4));
         fd.append("model", String(model.value || "yolov8n.pt"));
+        
+        const emotionCheck = document.getElementById("emotionCheck");
+        if (emotionCheck && emotionCheck.checked) {
+          fd.append("emotion", "true");
+        }
 
         try {
           const res = await fetch("/api/detect-image", { method: "POST", body: fd });
