@@ -22,19 +22,42 @@ jobs:
       - name: Run the tests inside the image
         run: docker run --rm dlproject sh -c "pip install -q pytest && python -m pytest"
 
-      - name: Check the running container with the real model
+      - name: Check the running container with the real models
         run: |
-          docker run -d --name web -p 7860:7860 -e APP_PASSWORD=ci-only dlproject
-          for i in $(seq 1 60); do
-            curl -fs http://localhost:7860/health && break
-            sleep 2
-          done
-          docker exec web python -c "import cv2, numpy as np; cv2.imwrite('/tmp/t.png', np.zeros((480, 640, 3), np.uint8))"
-          docker cp web:/tmp/t.png t.png
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:7860/)" = 401
-          test "$(curl -s -o /dev/null -w '%{http_code}' -u ci:ci-only http://localhost:7860/video-feed)" = 403
-          curl -fsS -u ci:ci-only -F image=@t.png -F emotion=true -o out.jpg http://localhost:7860/api/detect-image
-          file out.jpg | grep JPEG
+          # No network inside: proves that every model is already in the image
+          docker network create --internal offline
+          docker run -d --name web --network offline -e APP_PASSWORD=ci-only dlproject
+          cat > check.py <<'EOF'
+          import base64, json, time, urllib.error, urllib.request
+
+          BASE = "http://127.0.0.1:7860"
+          for _ in range(60):
+              try:
+                  urllib.request.urlopen(BASE + "/health")
+                  break
+              except OSError:
+                  time.sleep(2)
+
+          try:
+              urllib.request.urlopen(BASE + "/")
+              raise SystemExit("page opened without a password")
+          except urllib.error.HTTPError as e:
+              assert e.code == 401, e.code
+
+          image = open("static/sample.webp", "rb").read()
+          parts = {"emotion": "true", "zone": "[[0,0],[1,0],[1,1],[0,1]]"}
+          body = b"".join(
+              f'--x\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in parts.items())
+          body += b'--x\r\nContent-Disposition: form-data; name="image"; filename="a.webp"\r\n\r\n' + image + b"\r\n--x--\r\n"
+          req = urllib.request.Request(BASE + "/api/detect", body, {
+              "Content-Type": "multipart/form-data; boundary=x",
+              "Authorization": "Basic " + base64.b64encode(b"ci:ci-only").decode()})
+          result = json.load(urllib.request.urlopen(req, timeout=120))
+          print(result)
+          assert result["people"] == result["people_in_zone"] == 2
+          assert len(result["hide"]) >= 2
+          EOF
+          docker exec -i web python - < check.py
 
       - name: Show container logs on failure
         if: failure()

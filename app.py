@@ -102,6 +102,13 @@ class Models:
             self._emotion = create_emotion_detector()
         return self._emotion
 
+    def warm_up(self):
+        """Load the default models early, so the first visitor does not wait."""
+        with self.lock:
+            blank = np.zeros((480, 640, 3), np.uint8)
+            self.yolo(app.config["MODELS"][0])(blank, verbose=False)
+            self.faces().find(blank)
+
 
 models = Models()
 
@@ -273,4 +280,5 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000"))
     if host in {"127.0.0.1", "localhost", "::1"} and "DETECTIONS_PER_MINUTE" not in os.environ:
         app.config["DETECTIONS_PER_MINUTE"] = 3000  # only this computer can connect
+    threading.Thread(target=models.warm_up, daemon=True).start()
     app.run(host=host, port=port, debug=_env_bool("FLASK_DEBUG", False), threaded=True)

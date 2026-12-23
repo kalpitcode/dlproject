@@ -1,199 +1,167 @@
 ---
-title: Yolo Object Detector
-emoji: 🌍
-colorFrom: yellow
-colorTo: red
+title: Restricted Zone Monitor
+emoji: 🚧
+colorFrom: green
+colorTo: gray
 sdk: docker
+app_port: 7860
 pinned: false
-license: openrail
+license: agpl-3.0
 ---
 
-# YOLOv8 AI Object Detection (Evaluator Demo)
+# Restricted Zone Monitor
 
-Real-time object detection project built with **YOLOv8**, with:
-- command-line detection on webcam/video
-- evaluation script for FPS and detection statistics
-- a clean Flask website for live demo and image upload
+Watches a camera and raises an alert when a person steps into an area you mark.
+Faces are hidden in the web app by default, and in the desktop pipeline with
+`--blur-faces`.
 
-This repo is designed to be easy to run during evaluation.
+![People walk through a room; the marked zone turns red when someone enters it](docs/demo.gif)
 
-## What This Project Demonstrates
+- **Web app:** use your browser's camera or a picture, draw a zone, get alerts
+- **Desktop pipeline:** adds tracking, an alert log with snapshots, pose, facial
+  expressions and scene captions
+- **Measured:** accuracy on labelled images and speed on a laptop CPU, below
 
-- **Real-time inference** using pretrained YOLOv8 models
-- **Computer vision pipeline** with OpenCV frame capture + annotation
-- **Performance measurement** (FPS, detections/frame, confidence stats)
-- **Web deployment basics** using Flask for interactive demos
-- **Optional AI modules** in `ai_detect.py`:
-  - emotion detection
-  - pose estimation
-  - scene description
+## Quick start
 
-## Project Structure
+Needs Python 3.10 or newer. No GPU required.
 
-```text
-dlproject/
-├── app.py                  # Flask web app (live stream + image upload demo)
-├── detect.py               # CLI real-time detection (webcam/video)
-├── evaluate.py             # CLI evaluation metrics (FPS/stats)
-├── ai_detect.py            # Advanced AI version with optional modules
-├── emotion.py              # Emotion detection shared by app.py and ai_detect.py
-├── tests/                  # Automated tests (models are faked, so they run fast)
-├── templates/index.html    # Web UI
-├── static/styles.css       # Web UI styling
-├── requirements.txt        # Dependencies
-└── README.md               # This file
-```
-
-## Quick Start (Recommended for Evaluation)
-
-### 1) Create and activate virtual environment
-
-**Windows (PowerShell):**
 ```bash
 python -m venv venv
-venv\Scripts\activate
-```
-
-**Mac/Linux:**
-```bash
-python -m venv venv
-source venv/bin/activate
-```
-
-### 2) Install dependencies
-
-```bash
+venv\Scripts\activate            # Windows; on Mac/Linux: source venv/bin/activate
 pip install -r requirements.txt
+python app.py                    # then open http://127.0.0.1:5000
 ```
 
-### 3) Run the web demo
+Desktop pipeline:
 
 ```bash
-python app.py
+# Alert when someone enters the right half of the picture, with faces hidden
+python ai_detect.py --openvino --blur-faces --zone "0.5,0 1,0 1,1 0.5,1" --no-emotion --no-pose --no-scene
+
+# Every AI module, on a video file
+python ai_detect.py --source video.mp4
 ```
 
-Open: `http://127.0.0.1:5000/`
+Zone corners are fractions of the picture: `0,0` is the top left and `1,1` the
+bottom right. Alerts go to `alerts/events.jsonl`, each with a snapshot. Run
+`python ai_detect.py --help` for all options.
 
-## Demo Workflow for Evaluator
+## How it works
 
-1. Open web app home page.
-2. Start **Live webcam** stream.
-3. Change confidence slider and model (`yolov8n/s/m`) to show speed vs quality tradeoff.
-4. Upload a sample image and show annotated output.
-5. (Optional) run CLI evaluation:
-   ```bash
-   python evaluate.py --source 0 --max_frames 300
-   ```
+```mermaid
+flowchart LR
+    F[Video frame] --> Y[YOLOv8 + tracking]
+    F --> H[Face detector]
+    Y --> P[Hide faces and heads]
+    H --> P
+    F -. newest frame .-> B[Background threads:<br/>expressions, pose, captions]
+    Y --> Z{Feet inside<br/>the zone?}
+    P --> D[Draw picture]
+    B --> D
+    Z -- new visit --> A[Alert + snapshot]
+    D --> A
+    D --> S[Screen or video]
+```
 
-## CLI Usage
+- **One alert per visit.** A person must be in the zone for 3 frames in a row, and
+  can only trigger another alert after 2 seconds outside it. This stops flickering
+  detections from flooding the log.
+- **Privacy fails safe.** The head area of every detected person is covered, even
+  when no face is found. If the face detector cannot load, the program stops
+  instead of showing faces.
+- **Slow models do not hold up the video.** They run in threads that always take
+  the newest frame and drop the ones they missed.
 
-### Real-time detection
+## Results
+
+### Accuracy
+
+YOLOv8n on 500 random images from COCO val2017, which it was not trained on:
+
+| Backend | mAP50 | mAP50-95 | Person AP50 | Person precision | Person recall |
+|---|---|---|---|---|---|
+| PyTorch | 0.527 | 0.376 | 0.726 | 0.742 | 0.674 |
+| OpenVINO | 0.527 | 0.376 | 0.726 | 0.742 | 0.674 |
+
+Converting the model to OpenVINO did not change its accuracy. Recall shows the
+main limit: at the threshold that best balances precision and recall, the model
+misses about a third of labelled people.
+
+### Speed
+
+YOLO, expressions and pose together on a 768x432 video, Intel Core i7-1255U
+laptop, plugged in:
+
+| Setting | Median FPS | Range | Speed-up |
+|---|---|---|---|
+| Baseline (PyTorch, no threads) | 10.3 | 9.9-13.0 | 1.0x |
+| Background threads | 19.6 | 17.2-19.9 | 1.9x |
+| OpenVINO | 17.3 | 17.2-17.6 | 1.7x |
+| OpenVINO + background threads | 42.6 | 41.9-43.0 | 4.1x |
+
+Laptop speeds vary between runs, so the settings take turns over several rounds.
+With background threads, FPS is the video's frame rate; expressions and pose
+update less often than that.
+
+Reproduce with `python evaluate.py` and `python benchmark.py --source video.mp4`.
+
+## Deployment
+
+The Docker image includes its models, so the container starts without
+downloading anything. It works on Hugging Face Spaces (the settings are at the
+top of this file) or any Docker host:
+
 ```bash
-python detect.py
-python detect.py --source your_video.mp4
-python detect.py --source your_video.mp4 --save
-python detect.py --conf 0.5
+docker build -t zone-monitor .
+docker run -p 7860:7860 -e APP_PASSWORD=choose-one zone-monitor
 ```
 
-### Evaluation
-```bash
-python evaluate.py
-python evaluate.py --source your_video.mp4 --max_frames 500
-```
+| Variable | Default | Purpose |
+|---|---|---|
+| `APP_PASSWORD` | empty (no login) | Password for the whole app; any username works |
+| `TRUSTED_PROXY_COUNT` | `0` | Number of reverse proxies in front of the app, so visitors are rate limited separately |
+| `DETECTIONS_PER_MINUTE` | `120` | Limit per visitor; also sets the pace of the live camera |
+| `ENABLE_EMOTION` | `1` | Set to `0` to save memory: TensorFlow is then never loaded |
+| `ALLOWED_MODELS` | all; `yolov8n.pt` in Docker | YOLO models visitors can choose |
+| `YOLO_BACKEND` | `pytorch`; `openvino` in Docker | Inference engine |
 
-### Advanced AI pipeline
-```bash
-python ai_detect.py
-python ai_detect.py --no-scene
-python ai_detect.py --no-emotion
-python ai_detect.py --no-pose
-python ai_detect.py --every 3      # emotion/pose on every 3rd frame
-```
+Browsers only allow camera access over HTTPS, which hosting services provide.
 
-YOLO runs on every frame. With `--every N`, emotion and pose run on every Nth
-frame and their last results stay on screen in between, which trades freshness
-for speed. To measure the effect on your machine, compare the average FPS of:
+## Security
 
-```bash
-python ai_detect.py --source your_video.mp4 --no-scene --no-display --max-frames 200 --every 1
-python ai_detect.py --source your_video.mp4 --no-scene --no-display --max-frames 200 --every 3
-```
+- **Model allowlist:** YOLO weights are Python pickles, and Ultralytics can fetch
+  them from a URL, so loading a client-chosen file could run arbitrary code. The
+  server only loads models from a fixed list.
+- **Upload limits:** 10 MB per request and 50 megapixels, checked from the header
+  before decoding.
+- **Rate limits** on detection and on password guesses.
+- **Content Security Policy** with no inline scripts and no third-party requests.
+- **Uploaded pictures are not kept** after the response is sent.
 
-### Tests
+## Limitations
+
+- People who are not detected are not hidden and do not raise alerts. Do not rely
+  on this project as the only safety, security or privacy measure.
+- Position is judged by the bottom of a person's box, so someone whose feet are
+  out of view can be placed wrongly.
+- The web app counts people in the zone and does not track individuals.
+- Facial expression labels are a rough guess, not a reading of how someone feels,
+  and their accuracy has not been measured here.
+
+## Tests
+
 ```bash
 pip install pytest
 python -m pytest
 ```
 
-## Security
+The tests use fake models, so they run in seconds. CI also builds the Docker image
+and checks it with the real models and no network access.
 
-The web app treats every request as untrusted:
+## Licence
 
-- **Model allowlist:** YOLO weights are Python pickles, and Ultralytics can fetch
-  them from a URL, so loading a client-chosen file could run arbitrary code. Only
-  `yolov8n.pt`, `yolov8s.pt` and `yolov8m.pt` are accepted.
-- **Upload limits:** 10 MB per request and 50 megapixels per image.
-- **Input checks:** invalid values get a JSON 4xx response instead of a crash.
-
-- **Rate limits:** 10 detections and 60 page loads per minute for each visitor.
-- **Login:** set `APP_PASSWORD` to require a password (any username works).
-- **Webcam:** `/video-feed` opens the *server's* camera, so it is off unless the
-  app runs locally with `python app.py`, or `ENABLE_WEBCAM=1` is set.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `APP_PASSWORD` | empty (no login) | Password for the whole app |
-| `ENABLE_WEBCAM` | on for local runs, off when hosted | Allow the live camera stream |
-| `TRUSTED_PROXY_COUNT` | `0` | Number of reverse proxies in front of the app, so visitors are rate limited separately |
-
-When hosting the app, set `APP_PASSWORD` and serve it over HTTPS, because the
-browser sends the password with every request.
-
-## Notes
-
-- Default model is `yolov8n.pt` for fast CPU inference.
-- First run may download model weights automatically.
-- If webcam is busy, close apps like Zoom/Teams/Camera and retry.
-
-## Troubleshooting
-
-- **`ModuleNotFoundError: ultralytics`**  
-  Ensure virtual environment is active and reinstall:
-  ```bash
-  pip install -r requirements.txt
-  ```
-
-- **NumPy / PyTorch mismatch errors**  
-  Reinstall the pinned stack:
-  ```bash
-  pip install --upgrade "numpy>=2,<3" "torch>=2.4" "torchvision>=0.19"
-  ```
-
-- **Webcam cannot open**  
-  Try another camera index:
-  ```bash
-  python detect.py --source 1
-  ```
-
-## How It Works
-
-```text
-Video frame -> resize -> YOLOv8 (80 COCO classes) -> non-maximum suppression
-            -> draw boxes -> display with FPS counter
-```
-
-## Tech Stack
-
-- Python
-- Ultralytics YOLOv8
-- OpenCV
-- NumPy / PyTorch
-- Flask (web demo)
-
-## References
-
-- [Ultralytics YOLO Docs](https://docs.ultralytics.com/)
-- [OpenCV Documentation](https://docs.opencv.org/)
-- [PyTorch Documentation](https://pytorch.org/docs/)
-- [COCO Dataset](https://cocodataset.org/)
-
+[AGPL-3.0](LICENSE), because the project builds on
+[Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics), which uses that
+licence. Demo footage: [Intel IoT DevKit sample videos](https://github.com/intel-iot-devkit/sample-videos),
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), shortened and annotated.

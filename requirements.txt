@@ -1,4 +1,6 @@
-ultralytics>=8.0.0
+ultralytics>=8.3.0
+openvino>=2024.4
+lap>=0.5.12
 opencv-python>=4.8.0
 
 numpy>=2.0.0,<3.0.0
