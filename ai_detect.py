@@ -1,24 +1,23 @@
 """
-AI-Powered Object Detection — Advanced Version
-Adds three AI modules on top of YOLOv8:
-  1. Emotion Detection  — detects face emotions (happy, sad, angry, etc.)
-  2. Pose Estimation    — draws 33 body keypoints as a skeleton
-  3. Scene Description  — generates a natural language caption of the scene
+Live camera pipeline: YOLOv8 people/object detection plus optional modules.
+
+  - Restricted zone    alert when a tracked person enters a marked area
+  - Privacy mode       hide faces on screen, in recordings and in alert snapshots
+  - Emotion detection  label each face
+  - Pose estimation    draw a body skeleton
+  - Scene description  caption the scene in words
 
 Usage:
-    python ai_detect.py                      # webcam
-    python ai_detect.py --source video.mp4   # video file
-    python ai_detect.py --no-emotion         # skip emotion (faster)
-    python ai_detect.py --no-scene           # skip scene caption (faster)
-    python ai_detect.py --every 3            # emotion/pose on every 3rd frame (faster)
-
-Benchmark (no window, fixed number of frames):
-    python ai_detect.py --source video.mp4 --no-scene --no-display --max-frames 200 --every 1
+    python ai_detect.py                                  # webcam, all AI modules
+    python ai_detect.py --source video.mp4
+    python ai_detect.py --openvino                       # faster on Intel CPUs
+    python ai_detect.py --no-emotion --no-pose --no-scene
+    python ai_detect.py --blur-faces --zone "0.5,0 1,0 1,1 0.5,1"   # right half
 
 Controls while running:
-    q  — quit
-    s  — save screenshot
-    d  — force refresh scene description now
+    q  - quit
+    s  - save screenshot
+    d  - refresh the scene description now
 """
 
 import cv2
@@ -54,9 +53,13 @@ def _verify_torch_numpy():
 
 
 _verify_torch_numpy()
-from ultralytics import YOLO
 
 from emotion import create_emotion_detector, draw_emotions, run_emotion_detection
+from models import load_yolo
+from privacy import FaceFinder, hide_regions, private_regions
+from zones import AlertLog, Zone, ZoneMonitor
+
+PERSON = 0  # COCO class id
 
 
 class _LegacyPoseWrapper:
@@ -313,39 +316,104 @@ def draw_hud(frame, fps, n_objects, n_faces, pose_active):
 # Main Loop
 # ───────────────────────────────────────────────────────────────────────────────
 
+class Stage:
+    """
+    Runs one slow model, either inline or in its own thread.
+
+    In the background it always works on the newest frame and drops any it was
+    too busy for, so a slow model lowers its own update rate and not the video's.
+    """
+
+    def __init__(self, fn, initial=None, background=True):
+        self._fn = fn
+        self.result = initial
+        self._frame = None
+        self._stopping = False
+        self._ready = threading.Condition()
+        self._thread = None
+        if background:
+            self._thread = threading.Thread(target=self._work, daemon=True)
+            self._thread.start()
+
+    def submit(self, frame):
+        if self._thread is None:
+            self.result = self._fn(frame)
+            return
+        with self._ready:
+            self._frame = frame
+            self._ready.notify()
+
+    def _work(self):
+        while True:
+            with self._ready:
+                self._ready.wait_for(lambda: self._stopping or self._frame is not None)
+                if self._stopping:
+                    return
+                frame, self._frame = self._frame, None
+            self.result = self._fn(frame)
+
+    def close(self):
+        if self._thread is not None:
+            with self._ready:
+                self._stopping = True
+                self._ready.notify()
+            self._thread.join(timeout=10)
+
+
+def people_in(result):
+    """Return (track_id, (x1, y1, x2, y2)) for each person. Untracked ids are None."""
+    people = []
+    for box in result.boxes:
+        if int(box.cls[0]) == PERSON:
+            track_id = None if box.id is None else int(box.id[0])
+            people.append((track_id, tuple(box.xyxy[0].tolist())))
+    return people
+
+
 def run(source=0, model_path="yolov8n.pt", conf=0.4,
         use_emotion=True, use_pose=True, use_scene=True, save=False,
-        every=1, display=True, max_frames=None):
+        every=1, display=True, max_frames=None, background=True,
+        backend="pytorch", blur_faces=False, zone=None, alert_dir="alerts",
+        output="ai_output.mp4"):
     """
     Run the pipeline until the source ends, 'q' is pressed or max_frames is hit.
 
-    YOLO runs on every frame. Emotion and pose run on every `every`-th frame,
-    and their last results are redrawn on the frames in between.
+    YOLO runs on every frame. Emotion and pose are offered every `every`-th frame
+    and, by default, run in background threads; their latest results are drawn
+    on each frame. Returns the average FPS, not counting the first frame because
+    models warm up on it.
     """
     if every < 1:
         raise ValueError("every must be at least 1")
 
-    # ── Load YOLOv8 ────────────────────────────────────────────────────────────
     print("[INFO] Loading YOLOv8...")
-    yolo = YOLO(model_path)
+    yolo = load_yolo(model_path, backend)
 
-    # ── Load Emotion Detector ──────────────────────────────────────────────────
-    emotion_detector = None
+    # If faces must be hidden but cannot be found, this raises instead of
+    # carrying on with faces visible.
+    face_finder = FaceFinder() if blur_faces else None
+
+    monitor = ZoneMonitor(zone) if zone else None
+    alerts  = AlertLog(alert_dir) if zone else None
+
+    emotion_stage = None
     if use_emotion:
         print("[INFO] Loading emotion detector...")
-        emotion_detector = create_emotion_detector()
-        if emotion_detector is not None:
+        detector = create_emotion_detector()
+        if detector is not None:
+            emotion_stage = Stage(lambda f: run_emotion_detection(f, detector), [], background)
             print("[INFO] Emotion detector ready.")
 
-    # ── Load Pose Estimator ────────────────────────────────────────────────────
-    pose_estimator = None
+    pose_stage = pose_estimator = None
     if use_pose:
         print("[INFO] Loading MediaPipe pose estimator...")
         pose_estimator = _try_create_pose_estimator()
         if pose_estimator is not None:
+            pose_stage = Stage(
+                lambda f: pose_estimator.process(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)),
+                None, background)
             print("[INFO] Pose estimator ready.")
 
-    # ── Load Scene Describer ───────────────────────────────────────────────────
     scene_describer = None
     if use_scene:
         try:
@@ -355,122 +423,148 @@ def run(source=0, model_path="yolov8n.pt", conf=0.4,
         except Exception as e:
             print(f"[WARN] Scene description failed to load BLIP ({e}). Use --no-scene to continue.")
 
-    # ── Open Video ─────────────────────────────────────────────────────────────
     source = int(source) if str(source).isdigit() else source
     cap    = cv2.VideoCapture(source)
-    if not cap.isOpened():
-        print(f"[ERROR] Cannot open: {source}")
-        return
-
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
     writer = None
-    if save:
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter("ai_output.mp4", fourcc, 20, (w, h))
-
-    print("\n[INFO] Running! Controls: q=quit  s=screenshot  d=refresh caption\n")
-
-    prev_time   = time.time()
     frame_count = 0
-    start_time  = prev_time
+    first_done = prev_time = None
 
-    # Latest emotion/pose results, reused on skipped frames
-    emotion_results = []
-    pose_out        = None
+    try:
+        if not cap.isOpened():
+            print(f"[ERROR] Cannot open: {source}")
+            return 0.0
 
-    while max_frames is None or frame_count < max_frames:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        run_slow_models = frame_count % every == 0
-        frame_count += 1
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if save:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(output, fourcc, 20, (w, h))
 
-        # ── 1. YOLO Detection ──────────────────────────────────────────────────
-        yolo_results = yolo(frame, conf=conf, verbose=False)
-        annotated    = yolo_results[0].plot()
-        n_objects    = len(yolo_results[0].boxes)
+        print("\n[INFO] Running! Controls: q=quit  s=screenshot  d=refresh caption\n")
 
-        # ── 2. Emotion Detection ───────────────────────────────────────────────
-        if emotion_detector is not None:
-            if run_slow_models:
-                emotion_results = run_emotion_detection(frame, emotion_detector)
-                if emotion_results is None:
+        while max_frames is None or frame_count < max_frames:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            offer_frame = frame_count % every == 0
+            frame_count += 1
+
+            # 1. Detect objects. Tracking gives each person a stable id.
+            if monitor:
+                result = yolo.track(frame, persist=True, conf=conf, verbose=False)[0]
+            else:
+                result = yolo(frame, conf=conf, verbose=False)[0]
+            people = people_in(result) if monitor or face_finder else []
+
+            # 2. Hide faces first, so nothing below can show or save them.
+            visible = frame
+            if face_finder:
+                visible = hide_regions(
+                    frame, private_regions(frame, [box for _, box in people], face_finder))
+            annotated = result.plot(img=visible.copy())
+
+            # 3. Emotion and pose
+            if emotion_stage:
+                if offer_frame:
+                    emotion_stage.submit(frame)
+                if emotion_stage.result is None:
                     print("[WARN] Emotion detection failed (see error above); turning it off.")
-                    emotion_detector = None
-                    emotion_results  = []
-            annotated = draw_emotions(annotated, emotion_results)
-        n_faces = len(emotion_results)
+                    emotion_stage.close()
+                    emotion_stage = None
+                else:
+                    annotated = draw_emotions(annotated, emotion_stage.result)
+            n_faces = len(emotion_stage.result or []) if emotion_stage else 0
+            if pose_stage:
+                if offer_frame:
+                    pose_stage.submit(frame)
+                annotated = draw_pose(annotated, pose_stage.result, h, w)
 
-        # ── 3. Pose Estimation ─────────────────────────────────────────────────
-        if pose_estimator is not None:
-            if run_slow_models:
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                pose_out  = pose_estimator.process(rgb_frame)
-            annotated = draw_pose(annotated, pose_out, h, w)
+            # 4. Scene description
+            if scene_describer is not None:
+                scene_describer.update_frame(frame)
+                annotated = draw_caption_bar(annotated, scene_describer.get_caption())
 
-        # ── 4. Scene Description (background) ─────────────────────────────────
-        if scene_describer is not None:
-            scene_describer.update_frame(frame)
-            caption   = scene_describer.get_caption()
-            annotated = draw_caption_bar(annotated, caption)
+            # 5. Zone and stats
+            entered = []
+            if monitor:
+                tracked = [(i, box) for i, box in people if i is not None]
+                entered = monitor.update(tracked, w, h, time.monotonic())
+                annotated = zone.draw(annotated, monitor.occupied)
 
-        # ── 5. HUD ─────────────────────────────────────────────────────────────
-        cur_time  = time.time()
-        fps       = 1.0 / max(cur_time - prev_time, 1e-6)
-        prev_time = cur_time
-        annotated = draw_hud(annotated, fps, n_objects, n_faces,
-                             pose_estimator is not None)
+            now = time.perf_counter()
+            fps = 1.0 / max(now - prev_time, 1e-6) if prev_time else 0.0
+            prev_time = now
+            if first_done is None:
+                first_done = now
+            annotated = draw_hud(annotated, fps, len(result.boxes), n_faces,
+                                 pose_stage is not None)
 
-        # ── 6. Display ─────────────────────────────────────────────────────────
+            for track_id in entered:
+                event = alerts.write(track_id, annotated)
+                print(f"[ALERT] Person {track_id} entered the zone at {event['time']}")
+
+            if writer:
+                writer.write(annotated)
+            if not display:
+                continue
+
+            cv2.imshow("AI Detection  (q=quit  s=screenshot  d=caption refresh)", annotated)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+            elif key == ord("s"):
+                fname = f"ai_screenshot_{frame_count}.jpg"
+                cv2.imwrite(fname, annotated)
+                print(f"[INFO] Screenshot saved: {fname}")
+            elif key == ord("d") and scene_describer:
+                scene_describer.force_refresh()
+                print("[INFO] Caption refresh triggered.")
+    finally:
+        cap.release()
         if writer:
-            writer.write(annotated)
+            writer.release()
+        if scene_describer:
+            scene_describer.stop()
+        for stage in (emotion_stage, pose_stage):
+            if stage:
+                stage.close()
+        if pose_estimator:
+            pose_estimator.close()
+        if display:
+            cv2.destroyAllWindows()
 
-        if not display:
-            continue
-
-        cv2.imshow("AI Detection  (q=quit  s=screenshot  d=caption refresh)", annotated)
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("q"):
-            break
-        elif key == ord("s"):
-            fname = f"ai_screenshot_{frame_count}.jpg"
-            cv2.imwrite(fname, annotated)
-            print(f"[INFO] Screenshot saved: {fname}")
-        elif key == ord("d") and scene_describer:
-            scene_describer.force_refresh()
-            print("[INFO] Caption refresh triggered.")
-
-    elapsed = time.time() - start_time
-
-    # ── Cleanup ─────────────────────────────────────────────────────────────────
-    cap.release()
-    if writer:
-        writer.release()
-    if scene_describer:
-        scene_describer.stop()
-    if pose_estimator:
-        pose_estimator.close()
-    if display:
-        cv2.destroyAllWindows()
-    avg_fps = frame_count / elapsed if elapsed > 0 else 0.0
-    print(f"[INFO] Done. {frame_count} frames in {elapsed:.1f}s (average {avg_fps:.2f} FPS).")
+    elapsed = prev_time - first_done if frame_count > 1 else 0.0
+    avg_fps = (frame_count - 1) / elapsed if elapsed > 0 else 0.0
+    print(f"[INFO] Done. {frame_count} frames, average {avg_fps:.2f} FPS.")
     return avg_fps
+
+
+def _zone_arg(text):
+    try:
+        return Zone.parse(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="AI-Powered Object Detection")
+    parser = argparse.ArgumentParser(description="Live camera pipeline")
     parser.add_argument("--source",     default="0",          help="Webcam index or video path")
-    parser.add_argument("--model",      default="yolov8n.pt", help="YOLO weights")
+    parser.add_argument("--model",      default="yolov8n.pt", help="YOLO weights (trusted files only)")
     parser.add_argument("--conf",       type=float, default=0.4)
+    parser.add_argument("--openvino",   action="store_true",  help="Run YOLO with OpenVINO")
+    parser.add_argument("--blur-faces", action="store_true",  help="Hide faces everywhere")
+    parser.add_argument("--zone",       type=_zone_arg, metavar="POINTS",
+                        help='Restricted area as fractions of the frame, e.g. "0.5,0 1,0 1,1 0.5,1"')
+    parser.add_argument("--alert-dir",  default="alerts",     help="Where zone alerts are saved")
     parser.add_argument("--no-emotion", action="store_true",  help="Disable emotion detection")
     parser.add_argument("--no-pose",    action="store_true",  help="Disable pose estimation")
     parser.add_argument("--no-scene",   action="store_true",  help="Disable scene description")
-    parser.add_argument("--save",       action="store_true",  help="Save output video")
+    parser.add_argument("--save",       action="store_true",  help="Save the annotated video")
     parser.add_argument("--every",      type=int, default=1, metavar="N",
-                        help="Run emotion and pose on every Nth frame (default: 1)")
+                        help="Offer every Nth frame to emotion and pose (default: 1)")
+    parser.add_argument("--no-threads", action="store_true",
+                        help="Run emotion and pose inline instead of in background threads")
     parser.add_argument("--no-display", action="store_true",  help="Do not open a window")
     parser.add_argument("--max-frames", type=int, default=None, help="Stop after this many frames")
     args = parser.parse_args()
@@ -488,4 +582,9 @@ if __name__ == "__main__":
         every       = args.every,
         display     = not args.no_display,
         max_frames  = args.max_frames,
+        background  = not args.no_threads,
+        backend     = "openvino" if args.openvino else "pytorch",
+        blur_faces  = args.blur_faces,
+        zone        = args.zone,
+        alert_dir   = args.alert_dir,
     )
