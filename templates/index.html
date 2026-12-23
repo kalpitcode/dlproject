@@ -3,11 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    {% if in_browser %}
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'" />
+    {% endif %}
     <title>{{ title }}</title>
     <meta name="description" content="Detects people entering a restricted zone, with faces hidden by default." />
     <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" />
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
-    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+    <script src="{{ url_for('static', filename='app.js') }}" type="module"></script>
   </head>
   <body data-interval="{{ interval_ms }}">
     <header>
@@ -82,7 +85,8 @@
     </main>
 
     <footer>
-      <p>Pictures are sent to this server for detection and are not kept.
+      <p>{% if in_browser %}Detection runs on your device. Your pictures are never uploaded.{% else %}Pictures are sent to this server for detection and are not kept.{% endif %}
+
         Sample picture: <a href="https://github.com/intel-iot-devkit/sample-videos">Intel IoT DevKit</a>, CC BY 4.0.
         <a href="{{ source_url }}">Source code</a></p>
     </footer>

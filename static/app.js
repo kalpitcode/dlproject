@@ -1,4 +1,5 @@
-"use strict";
+// The server and the browser-only build each provide their own detector.js
+import { detect, load } from "./detector.js";
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas");
@@ -29,7 +30,7 @@ function setStatus(text, isError = false) {
   $("status").classList.toggle("error", isError);
 }
 
-/* ---------- Talking to the server ---------- */
+/* ---------- Detection ---------- */
 
 function toCanvas(source, width, height, maxSide) {
   const scale = Math.min(1, maxSide / Math.max(width, height));
@@ -40,25 +41,14 @@ function toCanvas(source, width, height, maxSide) {
   return copy;
 }
 
-async function detect(frame) {
-  const blob = await new Promise((done) => frame.toBlob(done, "image/jpeg", 0.85));
-  const form = new FormData();
-  form.append("image", blob, "frame.jpg");
-  form.append("conf", $("conf").value);
-  form.append("model", $("model").value);
-  form.append("hide_faces", $("hideFaces").checked);
-  form.append("emotion", Boolean($("emotion") && $("emotion").checked));
-  if (zone) form.append("zone", JSON.stringify(zone));
-
-  const res = await fetch("/api/detect", { method: "POST", body: form });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const error = new Error(body.error || `The server returned an error (${res.status}).`);
-    error.status = res.status;
-    throw error;
-  }
-  return body;
-}
+const analyse = (frame, live) => detect(frame, {
+  live,
+  zone,
+  conf: Number($("conf").value),
+  model: $("model").value,
+  hideFaces: $("hideFaces").checked,
+  emotion: Boolean($("emotion") && $("emotion").checked),
+});
 
 /* ---------- Drawing ---------- */
 
@@ -205,7 +195,15 @@ async function startCamera() {
   video.playsInline = true;
   video.srcObject = stream;
   await video.play();
-  setStatus("Starting detection…");
+  try {
+    await load(setStatus);
+  } catch (e) {
+    if (id !== runId) return;
+    newSource();
+    setStatus(e.message, true);
+    return;
+  }
+  if (id === runId) setStatus("Starting detection…");
 
   // One request at a time: the picture on screen is always the one that was
   // analysed, so a face is never shown before it has been hidden.
@@ -214,7 +212,7 @@ async function startCamera() {
     if (!document.hidden && !drawing) {
       const frame = toCanvas(video, video.videoWidth, video.videoHeight, MAX_SIDE.camera);
       try {
-        const result = await detect(frame);
+        const result = await analyse(frame, true);
         if (id !== runId) return;
         show(frame, result);
         setStatus("Watching the camera.");
@@ -233,9 +231,11 @@ async function analyseStill() {
   if (!still) return;
   const id = ++runId;
   const frame = still;
-  setStatus("Detecting…");
   try {
-    const result = await detect(frame);
+    await load(setStatus);
+    if (id !== runId) return;
+    setStatus("Detecting…");
+    const result = await analyse(frame, false);
     if (id !== runId) return;
     show(frame, result);
     setStatus("");
@@ -288,7 +288,7 @@ $("file").addEventListener("change", () => {
 });
 $("sampleBtn").addEventListener("click", async () => {
   try {
-    const res = await fetch("/static/sample.webp");
+    const res = await fetch(new URL("sample.webp", import.meta.url));
     if (!res.ok) throw new Error();
     await openImage(await res.blob());
   } catch {

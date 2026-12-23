@@ -204,5 +204,5 @@ def test_page_works_under_its_own_content_security_policy(client):
     html = res.get_data(as_text=True)
     assert "<style" not in html and " style=" not in html and "onclick" not in html
     assert html.count("<script") == 1 and 'src="/static/app.js"' in html
-    for asset in ("app.js", "styles.css", "favicon.svg", "sample.webp"):
+    for asset in ("app.js", "detector.js", "styles.css", "favicon.svg", "sample.webp"):
         assert client.get(f"/static/{asset}").status_code == 200

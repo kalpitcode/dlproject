@@ -12,4 +12,7 @@ Salesforce
 datasets
 alerts
 docs
+site
+.web_cache
+*.onnx
 *.mp4

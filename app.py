@@ -199,6 +199,7 @@ def index():
         source_url=SOURCE_URL,
         models=app.config["MODELS"],
         emotion_enabled=app.config["ENABLE_EMOTION"],
+        in_browser=False,
         # Pace the live camera a little below the rate limit
         interval_ms=math.ceil(60_000 / app.config["DETECTIONS_PER_MINUTE"] * 1.05),
     )

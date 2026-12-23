@@ -17,4 +17,7 @@ __pycache__/
 /alerts/
 /datasets/
 /runs/
+/site/
+/.web_cache/
+*.onnx
 *_openvino_model/

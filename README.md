@@ -17,6 +17,9 @@ Faces are hidden in the web app by default, and in the desktop pipeline with
 
 ![People walk through a room; the marked zone turns red when someone enters it](docs/demo.gif)
 
+**[Try it in your browser](https://kalpitcode.github.io/dlproject/)**. Detection runs on your device, and your
+pictures are never uploaded. The first visit downloads about 40 MB of models.
+
 - **Web app:** use your browser's camera or a picture, draw a zone, get alerts
 - **Desktop pipeline:** adds tracking, an alert log with snapshots, pose, facial
   expressions and scene captions
@@ -100,6 +103,10 @@ laptop, plugged in:
 | OpenVINO | 17.3 | 17.2-17.6 | 1.7x |
 | OpenVINO + background threads | 42.6 | 41.9-43.0 | 4.1x |
 
+In the browser version, one camera frame took about 130 ms on the same laptop. It
+uses a smaller picture for live video (480 instead of 640 pixels), which lowers
+recall for people from 0.67 to 0.60.
+
 Laptop speeds vary between runs, so the settings take turns over several rounds.
 With background threads, FPS is the video's frame rate; expressions and pose
 update less often than that.
@@ -107,6 +114,33 @@ update less often than that.
 Reproduce with `python evaluate.py` and `python benchmark.py --source video.mp4`.
 
 ## Deployment
+
+There are two ways to put the web app online. They share the same page.
+
+| | Browser-only | Server |
+|---|---|---|
+| Runs on | GitHub Pages or any static host | Any Docker host |
+| Detection | On the visitor's device | On the server |
+| Pictures | Never leave the device | Sent to the server, not kept |
+| Extras | None | Facial expressions, login, choice of models |
+
+### Browser-only
+
+[pages.yml](.github/workflows/pages.yml) builds, checks and publishes the site on
+every push to `main`. In a fork, first set **Settings > Pages > Source** to
+**GitHub Actions**. To build it yourself:
+
+```bash
+pip install -r web/requirements.txt
+python web/build.py                       # writes site/
+python web/check.py --browser chrome      # tests it in a real browser
+```
+
+YOLO runs through ONNX Runtime and the face detector through MediaPipe, both
+compiled to WebAssembly. The libraries are pinned by checksum and served from the
+site itself, so the page contacts no other server.
+
+### Server
 
 The Docker image includes its models, so the container starts without
 downloading anything. It works on Hugging Face Spaces (the settings are at the
@@ -126,9 +160,12 @@ docker run -p 7860:7860 -e APP_PASSWORD=choose-one zone-monitor
 | `ALLOWED_MODELS` | all; `yolov8n.pt` in Docker | YOLO models visitors can choose |
 | `YOLO_BACKEND` | `pytorch`; `openvino` in Docker | Inference engine |
 
-Browsers only allow camera access over HTTPS, which hosting services provide.
+Hugging Face needs a paid plan to create a Docker Space. Browsers only allow camera
+access over HTTPS, which hosting services provide.
 
 ## Security
+
+These protect the server version:
 
 - **Model allowlist:** YOLO weights are Python pickles, and Ultralytics can fetch
   them from a URL, so loading a client-chosen file could run arbitrary code. The
@@ -145,7 +182,8 @@ Browsers only allow camera access over HTTPS, which hosting services provide.
   on this project as the only safety, security or privacy measure.
 - Position is judged by the bottom of a person's box, so someone whose feet are
   out of view can be placed wrongly.
-- The web app counts people in the zone and does not track individuals.
+- The web app counts people in the zone and does not track individuals. It checks
+  camera frames one at a time, so someone passing through quickly can be missed.
 - Facial expression labels are a rough guess, not a reading of how someone feels,
   and their accuracy has not been measured here.
 
