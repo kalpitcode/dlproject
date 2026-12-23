@@ -1,94 +1,130 @@
 """
-Evaluation Script — Measure detection performance on a video/image folder.
+Accuracy test: score YOLOv8 on labelled images it was not trained on.
+
+Uses a fixed random sample of the COCO val2017 set and reports mean average
+precision (mAP), the standard measure of detection accuracy.
 
 Usage:
-    python evaluate.py                        # evaluate on sample webcam frames
-    python evaluate.py --source video.mp4     # evaluate on video
+    python evaluate.py                          # 500 images, PyTorch and OpenVINO
+    python evaluate.py --images 1000 --backend openvino
 """
 
-import cv2
-import time
 import argparse
-import numpy as np
-from ultralytics import YOLO
+import io
+import json
+import random
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from models import fetch, load_yolo
+
+# This host only has a certificate for its storage provider's name, hence http.
+COCO = "http://images.cocodataset.org"
+DATA = Path(__file__).resolve().parent / "datasets"
 
 
-def evaluate(source=0, model_path="yolov8n.pt", conf=0.4, max_frames=300):
-    """
-    Collects FPS, detection count per frame, and confidence stats.
-    Prints a summary table at the end.
-    """
+class RemoteFile(io.RawIOBase):
+    """Read-only remote file, so one member of a large zip can be fetched alone."""
 
-    model = YOLO(model_path)
-    source = int(source) if str(source).isdigit() else source
-    cap = cv2.VideoCapture(source)
+    def __init__(self, url):
+        self.url, self.pos = url, 0
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as r:
+            self.size = int(r.headers["Content-Length"])
 
-    if not cap.isOpened():
-        print(f"[ERROR] Cannot open: {source}")
-        return
+    def readable(self):
+        return True
 
-    fps_list   = []
-    det_counts = []
-    conf_list  = []
+    def seekable(self):
+        return True
 
-    print(f"[INFO] Evaluating on {max_frames} frames...")
-    frame_idx = 0
+    def tell(self):
+        return self.pos
 
-    while frame_idx < max_frames:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    def seek(self, offset, whence=io.SEEK_SET):
+        self.pos = offset + {io.SEEK_SET: 0, io.SEEK_CUR: self.pos, io.SEEK_END: self.size}[whence]
+        return self.pos
 
-        t0      = time.time()
-        results = model(frame, conf=conf, verbose=False)
-        t1      = time.time()
+    def readinto(self, buf):
+        if self.pos >= self.size:
+            return 0
+        last = min(self.pos + len(buf), self.size) - 1
+        req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{last}"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read()
+        buf[:len(data)] = data
+        self.pos += len(data)
+        return len(data)
 
-        elapsed = t1 - t0
-        fps_list.append(1.0 / elapsed if elapsed > 0 else 0)
 
-        boxes = results[0].boxes
-        det_counts.append(len(boxes))
+def load_annotations():
+    path = DATA / "instances_val2017.json"
+    if not path.is_file():
+        print("[INFO] Downloading COCO val2017 labels...")
+        DATA.mkdir(parents=True, exist_ok=True)
+        remote = io.BufferedReader(RemoteFile(f"{COCO}/annotations/annotations_trainval2017.zip"), 1 << 20)
+        with zipfile.ZipFile(remote) as z:
+            data = z.read("annotations/instances_val2017.json")
+        path.write_bytes(data)
+    return json.loads(path.read_text(encoding="utf-8"))
 
-        if len(boxes) > 0:
-            confs = boxes.conf.cpu().numpy()
-            conf_list.extend(confs.tolist())
 
-        frame_idx += 1
+def prepare(n_images, seed=0):
+    """Write a sample in YOLO format and return the path of its dataset file."""
+    coco = load_annotations()
+    categories = sorted(coco["categories"], key=lambda c: c["id"])
+    class_index = {c["id"]: i for i, c in enumerate(categories)}
+    images = random.Random(seed).sample(sorted(coco["images"], key=lambda i: i["id"]), n_images)
 
-    cap.release()
+    root = DATA / f"coco_val_{n_images}_{seed}"
+    (root / "labels").mkdir(parents=True, exist_ok=True)
+    lines = {i["id"]: [] for i in images}
+    sizes = {i["id"]: (i["width"], i["height"]) for i in images}
+    for a in coco["annotations"]:
+        if a["image_id"] in lines and not a["iscrowd"]:
+            w, h = sizes[a["image_id"]]
+            x, y, bw, bh = a["bbox"]
+            lines[a["image_id"]].append(
+                f"{class_index[a['category_id']]} {(x + bw / 2) / w:.6f} {(y + bh / 2) / h:.6f} "
+                f"{bw / w:.6f} {bh / h:.6f}")
+    for i in images:
+        (root / "labels" / f"{Path(i['file_name']).stem}.txt").write_text("\n".join(lines[i["id"]]))
 
-    # ── Summary ────────────────────────────────────────────────────────────────
-    fps_arr   = np.array(fps_list)
-    det_arr   = np.array(det_counts)
-    conf_arr  = np.array(conf_list) if conf_list else np.array([0.0])
+    def download(i):
+        fetch(f"{COCO}/val2017/{i['file_name']}", root / "images" / i["file_name"], quiet=True)
 
-    print("\n" + "="*48)
-    print("        EVALUATION SUMMARY")
-    print("="*48)
-    print(f"  Frames processed      : {frame_idx}")
-    print(f"  Avg FPS               : {fps_arr.mean():.2f}")
-    print(f"  Min / Max FPS         : {fps_arr.min():.2f} / {fps_arr.max():.2f}")
-    print(f"  Avg detections/frame  : {det_arr.mean():.2f}")
-    print(f"  Max detections/frame  : {det_arr.max()}")
-    print(f"  Avg confidence        : {conf_arr.mean():.3f}")
-    print(f"  Min confidence        : {conf_arr.min():.3f}")
-    print(f"  Max confidence        : {conf_arr.max():.3f}")
-    print("="*48)
-    print("\nNote: For mAP / IoU metrics, run:")
-    print("  model.val()   after training on a labelled dataset.\n")
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(download, images))
+
+    names = {i: c["name"] for i, c in enumerate(categories)}
+    config = root / "data.yaml"
+    # JSON is valid YAML
+    config.write_text(json.dumps({"path": str(root), "train": "images", "val": "images", "names": names}))
+    return config
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Measure YOLOv8 detection accuracy on COCO")
+    parser.add_argument("--model", default="yolov8n.pt", help="YOLO weights (trusted files only)")
+    parser.add_argument("--images", type=int, default=500, help="Sample size, up to 5000")
+    parser.add_argument("--backend", choices=["pytorch", "openvino", "both"], default="both")
+    args = parser.parse_args()
+
+    config = prepare(args.images)
+    rows = []
+    for backend in ["pytorch", "openvino"] if args.backend == "both" else [args.backend]:
+        box = load_yolo(args.model, backend).val(
+            data=str(config), imgsz=640, device="cpu", workers=0, plots=False, verbose=False).box
+        person = list(box.ap_class_index).index(0)
+        rows.append((backend, box.map50, box.map, box.ap50[person], box.p[person], box.r[person]))
+
+    print(f"\n{args.model} on {args.images} COCO val2017 images\n")
+    print("| Backend | mAP50 | mAP50-95 | Person AP50 | Person precision | Person recall |")
+    print("|---|---|---|---|---|---|")
+    for backend, *scores in rows:
+        print(f"| {backend} | " + " | ".join(f"{s:.3f}" for s in scores) + " |")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Evaluate YOLOv8 detection speed and stats")
-    parser.add_argument("--source",     default="0",          help="Webcam index or video path")
-    parser.add_argument("--model",      default="yolov8n.pt", help="YOLO weights")
-    parser.add_argument("--conf",       type=float, default=0.4)
-    parser.add_argument("--max_frames", type=int,   default=300)
-    args = parser.parse_args()
-
-    evaluate(
-        source=args.source,
-        model_path=args.model,
-        conf=args.conf,
-        max_frames=args.max_frames,
-    )
+    main()
