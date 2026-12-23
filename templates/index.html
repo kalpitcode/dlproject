@@ -4,263 +4,87 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{{ title }}</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
-    <link rel="stylesheet" href="/static/styles.css" />
+    <meta name="description" content="Detects people entering a restricted zone, with faces hidden by default." />
+    <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
   </head>
-  <body>
-    <div class="bg"></div>
-    <header class="header">
-      <div class="container">
-        <div class="brand">
-          <div class="logo">YOLO</div>
-          <div>
-            <div class="title">{{ title }}</div>
-            <div class="subtitle">Live webcam + image upload demo</div>
-          </div>
-        </div>
-
-        <div class="pill">
-          <span class="dot"></span>
-          <span id="healthText">Checking…</span>
-        </div>
-      </div>
+  <body data-interval="{{ interval_ms }}">
+    <header>
+      <h1>{{ title }}</h1>
+      <p>Mark a restricted area and get an alert when someone steps into it. Faces are hidden by default.</p>
     </header>
 
-    <main class="container main">
-      <section class="grid">
-        <div class="card">
-          <div class="cardHead">
-            <h2>Live webcam</h2>
-            <p>Real-time object detection streamed to your browser.</p>
-          </div>
+    <main>
+      <section class="viewer" aria-label="Video and results">
+        <div class="sources">
+          <button id="cameraBtn" class="primary" type="button">Start camera</button>
+          <button id="fileBtn" type="button">Choose image</button>
+          <button id="sampleBtn" type="button">Try the sample</button>
+          <input id="file" type="file" accept="image/*" hidden />
+        </div>
 
-          {% if not webcam_enabled %}
-          <p>The live webcam is turned off on this server. You can still upload an image.</p>
+        <div id="stage" class="stage">
+          <canvas id="canvas" width="768" height="432" role="img" aria-label="Detection result"></canvas>
+          <p id="empty">Start your camera, choose an image or try the sample.<br />You can also drop an image here.</p>
+        </div>
+
+        <p id="status" class="status" role="status"></p>
+
+        <dl class="stats">
+          <div><dt>People</dt><dd id="people">0</dd></div>
+          <div><dt>In zone</dt><dd id="inZone">0</dd></div>
+          <div><dt>Objects</dt><dd id="objects">0</dd></div>
+          <div><dt>Model time</dt><dd id="time">0 ms</dd></div>
+        </dl>
+      </section>
+
+      <aside>
+        <section>
+          <h2>Restricted zone</h2>
+          <label for="zone">Area</label>
+          <select id="zone">
+            <option value="none">Off</option>
+            <option value="left">Left half</option>
+            <option value="right">Right half</option>
+            <option value="custom">Draw my own</option>
+          </select>
+          <div id="drawHelp" hidden>
+            <p>Click at least 3 corners on the picture, then finish.</p>
+            <button id="finishZone" type="button" disabled>Finish zone</button>
+            <button id="clearZone" type="button">Start over</button>
+          </div>
+        </section>
+
+        <section>
+          <h2>Detection</h2>
+          <label class="check"><input id="hideFaces" type="checkbox" checked /> Hide faces</label>
+          {% if emotion_enabled %}
+          <label class="check"><input id="emotion" type="checkbox" /> Read facial expressions (slower)</label>
           {% endif %}
+          <label for="conf">Minimum confidence: <output id="confOut">40%</output></label>
+          <input id="conf" type="range" min="0.1" max="0.9" step="0.05" value="0.4" />
+          <label for="model"{% if models|length == 1 %} hidden{% endif %}>Model</label>
+          <select id="model"{% if models|length == 1 %} hidden{% endif %}>
+            {% for m in models %}
+            <option value="{{ m }}">{{ {"yolov8n.pt": "Nano (fastest)", "yolov8s.pt": "Small", "yolov8m.pt": "Medium (most accurate)"}[m] }}</option>
+            {% endfor %}
+          </select>
+          <button id="save" type="button" disabled>Save picture</button>
+        </section>
 
-          <div class="controls">
-            <label class="field">
-              <span>Camera source</span>
-              <input id="source" type="number" value="0" min="0" step="1" />
-            </label>
-
-            <label class="field">
-              <span>Model</span>
-              <select id="model">
-                <option value="yolov8n.pt" selected>yolov8n (fast)</option>
-                <option value="yolov8s.pt">yolov8s (better)</option>
-                <option value="yolov8m.pt">yolov8m (best)</option>
-              </select>
-            </label>
-
-            <label class="field">
-              <span>Confidence: <b id="confLabel">0.40</b></span>
-              <input id="conf" type="range" min="0" max="1" step="0.01" value="0.4" />
-            </label>
-
-            <div class="row">
-              <button id="startBtn" class="btn primary"{% if not webcam_enabled %} disabled{% endif %}>Start stream</button>
-              <button id="stopBtn" class="btn" disabled>Stop</button>
-            </div>
-          </div>
-
-          <div class="viewer">
-            <div class="viewerTop">
-              <div class="badge">MJPEG</div>
-              <div class="hint">If camera is busy, close other apps using it.</div>
-            </div>
-            <div class="frame">
-              <img id="streamImg" alt="Live stream will appear here" />
-              <div id="streamPlaceholder" class="placeholder">
-                Click <b>Start stream</b> to begin.
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="cardHead">
-            <h2>Upload an image</h2>
-            <p>Run YOLO once and download/preview the annotated result.</p>
-          </div>
-
-          <form id="uploadForm" class="controls" enctype="multipart/form-data">
-            <label class="fileDrop" id="fileDrop">
-              <input id="imageFile" name="image" type="file" accept="image/*" />
-              <div class="fileDropInner">
-                <div class="fileIcon">⬆</div>
-                <div>
-                  <div class="fileTitle">Drop an image or click to browse</div>
-                  <div class="fileMeta">JPG/PNG supported</div>
-                </div>
-              </div>
-            </label>
-
-            <label class="field" style="margin-top: 15px; flex-direction: row; align-items: center; justify-content: flex-start; gap: 10px;">
-              <input type="checkbox" id="emotionCheck" style="width: auto; transform: scale(1.2);" />
-              <span style="margin: 0; font-weight: 500;">Enable Emotion Detection (Faces)</span>
-            </label>
-
-            <div class="row">
-              <button id="runBtn" class="btn primary" type="submit" disabled>
-                Run detection
-              </button>
-              <a id="downloadLink" class="btn" href="#" download="detected.jpg" style="display:none;">
-                Download result
-              </a>
-            </div>
-          </form>
-
-          <div class="viewer">
-            <div class="viewerTop">
-              <div class="badge">Result</div>
-              <div id="uploadStatus" class="hint"></div>
-            </div>
-            <div class="frame">
-              <img id="resultImg" alt="Detection result preview" />
-              <div id="resultPlaceholder" class="placeholder">
-                Choose an image to preview results.
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="footer">
-        <div class="footerCard">
-          <div class="footerTitle">Demo tips for your evaluator</div>
-          <ul class="footerList">
-            <li>Try different confidence thresholds to show precision vs recall behavior.</li>
-            <li>Switch models (n/s/m) to show speed/accuracy trade-offs.</li>
-            <li>Use a crowded scene to show multi-object detection.</li>
-          </ul>
-        </div>
-      </section>
+        <section>
+          <h2>Alerts</h2>
+          <ol id="alerts" aria-live="polite"></ol>
+          <p id="noAlerts">No alerts yet. Turn on a zone to start watching it.</p>
+        </section>
+      </aside>
     </main>
 
-    <script>
-      const $ = (id) => document.getElementById(id);
-
-      const healthText = $("healthText");
-      const conf = $("conf");
-      const confLabel = $("confLabel");
-      const source = $("source");
-      const model = $("model");
-      const startBtn = $("startBtn");
-      const stopBtn = $("stopBtn");
-      const streamImg = $("streamImg");
-      const streamPlaceholder = $("streamPlaceholder");
-
-      const imageFile = $("imageFile");
-      const runBtn = $("runBtn");
-      const uploadForm = $("uploadForm");
-      const uploadStatus = $("uploadStatus");
-      const resultImg = $("resultImg");
-      const resultPlaceholder = $("resultPlaceholder");
-      const downloadLink = $("downloadLink");
-
-      conf.addEventListener("input", () => {
-        confLabel.textContent = Number(conf.value).toFixed(2);
-      });
-
-      async function checkHealth() {
-        try {
-          const res = await fetch("/health", { cache: "no-store" });
-          const data = await res.json();
-          healthText.textContent = data.ok ? "Server online" : "Server error";
-        } catch (e) {
-          healthText.textContent = "Server offline";
-        }
-      }
-      checkHealth();
-      setInterval(checkHealth, 5000);
-
-      function streamUrl() {
-        const params = new URLSearchParams({
-          source: String(source.value || 0),
-          model: String(model.value || "yolov8n.pt"),
-          conf: String(conf.value || 0.4),
-          t: String(Date.now()), // cache-bust
-        });
-        return `/video-feed?${params.toString()}`;
-      }
-
-      function startStream() {
-        streamPlaceholder.style.display = "none";
-        streamImg.style.display = "block";
-        streamImg.src = streamUrl();
-        startBtn.disabled = true;
-        stopBtn.disabled = false;
-      }
-
-      function stopStream() {
-        streamImg.src = "";
-        streamImg.style.display = "none";
-        streamPlaceholder.style.display = "flex";
-        startBtn.disabled = false;
-        stopBtn.disabled = true;
-      }
-
-      startBtn.addEventListener("click", startStream);
-      stopBtn.addEventListener("click", stopStream);
-
-      imageFile.addEventListener("change", () => {
-        runBtn.disabled = !imageFile.files || imageFile.files.length === 0;
-        uploadStatus.textContent = "";
-        downloadLink.style.display = "none";
-        if (imageFile.files && imageFile.files[0]) {
-          resultPlaceholder.style.display = "none";
-          resultImg.style.display = "block";
-          resultImg.src = URL.createObjectURL(imageFile.files[0]);
-        } else {
-          resultImg.src = "";
-          resultImg.style.display = "none";
-          resultPlaceholder.style.display = "flex";
-        }
-      });
-
-      uploadForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        if (!imageFile.files || imageFile.files.length === 0) return;
-
-        runBtn.disabled = true;
-        uploadStatus.textContent = "Running detection…";
-        downloadLink.style.display = "none";
-
-        const fd = new FormData();
-        fd.append("image", imageFile.files[0]);
-        fd.append("conf", String(conf.value || 0.4));
-        fd.append("model", String(model.value || "yolov8n.pt"));
-        
-        const emotionCheck = document.getElementById("emotionCheck");
-        if (emotionCheck && emotionCheck.checked) {
-          fd.append("emotion", "true");
-        }
-
-        try {
-          const res = await fetch("/api/detect-image", { method: "POST", body: fd });
-          if (!res.ok) {
-            const err = await res.json().catch(() => ({ error: "Unknown error" }));
-            throw new Error(err.error || "Request failed");
-          }
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          resultImg.src = url;
-          downloadLink.href = url;
-          downloadLink.style.display = "inline-flex";
-          uploadStatus.textContent = "Done.";
-        } catch (err) {
-          uploadStatus.textContent = String(err.message || err);
-        } finally {
-          runBtn.disabled = false;
-        }
-      });
-    </script>
+    <footer>
+      <p>Pictures are sent to this server for detection and are not kept.
+        Sample picture: <a href="https://github.com/intel-iot-devkit/sample-videos">Intel IoT DevKit</a>, CC BY 4.0.
+        <a href="{{ source_url }}">Source code</a></p>
+    </footer>
   </body>
 </html>
-

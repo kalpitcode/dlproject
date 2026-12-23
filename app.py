@@ -1,75 +1,151 @@
+"""Web app: detect people and objects in images sent by the visitor's browser."""
+
 import hmac
 import io
+import json
 import math
 import os
+import threading
 import time
-from typing import Optional
 
 import cv2
 import numpy as np
-from flask import (
-    Flask,
-    Response,
-    abort,
-    jsonify,
-    render_template,
-    request,
-    send_file,
-)
+from flask import Flask, abort, jsonify, render_template, request
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from PIL import Image
-from ultralytics import YOLO
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from emotion import create_emotion_detector, draw_emotions, run_emotion_detection
+from emotion import create_emotion_detector, run_emotion_detection
+from models import load_yolo
+from privacy import FaceFinder, private_regions
+from zones import Zone
 
+APP_TITLE = "Restricted Zone Monitor"
+SOURCE_URL = "https://github.com/kalpitcode/dlproject"
 
-APP_TITLE = "YOLOv8 AI Object Detection"
+# Loading a weights file can run code inside it, and Ultralytics can fetch one
+# from a URL, so a client must never choose the path. Only accept known models.
+KNOWN_MODELS = ("yolov8n.pt", "yolov8s.pt", "yolov8m.pt")
 
-# YOLO() unpickles the weights file it is given and can fetch it from a URL, so
-# a client-supplied path could run arbitrary code. Only accept known models.
-DEFAULT_MODEL = "yolov8n.pt"
-ALLOWED_MODELS = frozenset({"yolov8n.pt", "yolov8s.pt", "yolov8m.pt"})
-
-DEFAULT_CONF = "0.4"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_PIXELS = 50_000_000
+PERSON = 0  # COCO class id
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
+def _env_bool(name: str, default: bool) -> bool:
     v = os.environ.get(name)
-    if v is None:
-        return default
-    return v.strip().lower() in {"1", "true", "yes", "y", "on"}
+    return default if v is None else v.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _safe_int(s: str, default: int) -> int:
-    try:
-        return int(s)
-    except Exception:
-        return default
+def _env_models() -> tuple:
+    wanted = os.environ.get("ALLOWED_MODELS")
+    if not wanted:
+        return KNOWN_MODELS
+    names = tuple(n.strip() for n in wanted.split(",") if n.strip())
+    if not names or not set(names) <= set(KNOWN_MODELS):
+        raise ValueError(f"ALLOWED_MODELS must be chosen from {', '.join(KNOWN_MODELS)}")
+    return names
 
 
-def _clamp(x: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, x))
+app = Flask(__name__)
+app.config.update(
+    MAX_CONTENT_LENGTH=MAX_UPLOAD_BYTES,
+    APP_PASSWORD=os.environ.get("APP_PASSWORD", ""),
+    MODELS=_env_models(),
+    ENABLE_EMOTION=_env_bool("ENABLE_EMOTION", True),
+    YOLO_BACKEND=os.environ.get("YOLO_BACKEND", "pytorch"),
+    DETECTIONS_PER_MINUTE=int(os.environ.get("DETECTIONS_PER_MINUTE", "120")),
+)
+
+# Behind a reverse proxy every visitor seems to share the proxy's address.
+# Only trust X-Forwarded-For for the stated number of proxies, because clients
+# can otherwise forge it to escape the rate limit.
+_proxies = int(os.environ.get("TRUSTED_PROXY_COUNT", "0"))
+if _proxies > 0:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=_proxies)
+
+# Created before the login check below, so password guesses are limited too.
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["60 per minute"],
+    storage_uri="memory://",
+)
 
 
-def _parse_model(value: str) -> str:
-    if value not in ALLOWED_MODELS:
-        abort(400, description="Unknown model")
-    return value
+class Models:
+    """Loads each model on first use. Inference is serialised by `lock`."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self._yolo = {}
+        self._faces = None
+        self._emotion = None
+        self._emotion_tried = False
+
+    def yolo(self, name):
+        if name not in self._yolo:
+            self._yolo.clear()  # keep one at a time to limit memory use
+            self._yolo[name] = load_yolo(name, app.config["YOLO_BACKEND"])
+        return self._yolo[name]
+
+    def faces(self):
+        if self._faces is None:
+            self._faces = FaceFinder()
+        return self._faces
+
+    def emotion(self):
+        if not self._emotion_tried:
+            self._emotion_tried = True
+            self._emotion = create_emotion_detector()
+        return self._emotion
 
 
-def _parse_conf(value: str) -> float:
-    try:
-        conf = float(value)
-    except ValueError:
-        conf = math.nan
-    if not math.isfinite(conf):
-        abort(400, description="Confidence must be a number between 0 and 1")
-    return _clamp(conf, 0.0, 1.0)
+models = Models()
+
+
+@app.before_request
+def require_login():
+    password = app.config["APP_PASSWORD"]
+    # Unknown URLs, static files and /health are not rate limited, so they must
+    # not reveal whether a password guess was right.
+    if not password or request.endpoint in {None, "static", "health"}:
+        return None
+    auth = request.authorization
+    given = (auth.password or "") if auth and auth.type == "basic" else ""
+    if hmac.compare_digest(given.encode(), password.encode()):
+        return None
+    res = jsonify({"error": "Login required"})
+    res.status_code = 401
+    res.headers["WWW-Authenticate"] = 'Basic realm="Restricted Zone Monitor"'
+    return res
+
+
+@app.after_request
+def security_headers(res):
+    res.headers["Content-Security-Policy"] = (
+        "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; "
+        "object-src 'none'; base-uri 'none'; form-action 'self'; "
+        # Hugging Face shows a Space inside a frame on its own site
+        "frame-ancestors 'self' https://huggingface.co"
+    )
+    res.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
+    res.headers["Referrer-Policy"] = "no-referrer"
+    res.headers["X-Content-Type-Options"] = "nosniff"
+    return res
+
+
+@app.errorhandler(HTTPException)
+def handle_http_error(e: HTTPException):
+    """Return errors as JSON, which is what the web page expects."""
+    message = e.description
+    if e.code == 413:
+        message = f"Image is too large (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)"
+    elif e.code == 429:
+        message = "Too many requests. Please wait a moment."
+    return jsonify({"error": message}), e.code
 
 
 def _decode_image(raw: bytes) -> np.ndarray:
@@ -89,81 +165,35 @@ def _decode_image(raw: bytes) -> np.ndarray:
     return img
 
 
-def _jpg_bytes(bgr: np.ndarray, quality: int = 85) -> bytes:
-    quality = int(_clamp(quality, 30, 95))
-    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-    if not ok:
-        raise RuntimeError("Failed to encode JPEG")
-    return buf.tobytes()
+def _parse_conf(value: str) -> float:
+    try:
+        conf = float(value)
+    except ValueError:
+        conf = math.nan
+    if not 0 <= conf <= 1:  # also false for nan
+        abort(400, description="Confidence must be a number between 0 and 1")
+    return conf
 
 
-class ModelStore:
-    def __init__(self) -> None:
-        self._model_path: Optional[str] = None
-        self._model: Optional[YOLO] = None
-
-    def get(self, model_path: str) -> YOLO:
-        if self._model is None or self._model_path != model_path:
-            self._model_path = model_path
-            self._model = YOLO(model_path)
-        return self._model
-
-
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
-models = ModelStore()
-emotion_detector = create_emotion_detector()
-
-# Access control, configured through environment variables (see README.md).
-app.config["APP_PASSWORD"] = os.environ.get("APP_PASSWORD", "")
-app.config["ENABLE_WEBCAM"] = _env_bool("ENABLE_WEBCAM", False)
-
-# Behind a reverse proxy every visitor seems to share the proxy's address.
-# Only trust X-Forwarded-For for the stated number of proxies, because clients
-# can otherwise forge it to escape the rate limit.
-_proxies = _safe_int(os.environ.get("TRUSTED_PROXY_COUNT", "0"), 0)
-if _proxies > 0:
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=_proxies)
-
-# Created before the login check below, so password guesses are limited too.
-limiter = Limiter(
-    get_remote_address,
-    app=app,
-    default_limits=["60 per minute"],
-    storage_uri="memory://",
-)
-
-
-@app.before_request
-def require_login():
-    password = app.config["APP_PASSWORD"]
-    # Unknown URLs, the stylesheet and /health are not rate limited, so they
-    # must not reveal whether a password guess was right.
-    if not password or request.endpoint in {None, "static", "health"}:
+def _parse_zone(value):
+    if not value:
         return None
-    auth = request.authorization
-    given = (auth.password or "") if auth and auth.type == "basic" else ""
-    if hmac.compare_digest(given.encode(), password.encode()):
-        return None
-    res = jsonify({"error": "Login required"})
-    res.status_code = 401
-    res.headers["WWW-Authenticate"] = 'Basic realm="Object detection demo"'
-    return res
-
-
-@app.errorhandler(HTTPException)
-def handle_http_error(e: HTTPException):
-    """Return errors as JSON, which is what the web page expects."""
-    message = e.description
-    if e.code == 413:
-        message = f"Image is too large (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)"
-    return jsonify({"error": message}), e.code
+    try:
+        return Zone(json.loads(value))
+    except (ValueError, TypeError, RecursionError):
+        abort(400, description="Zone must be a list of 3 to 20 points between 0 and 1")
 
 
 @app.get("/")
 def index():
     return render_template(
-        "index.html", title=APP_TITLE, webcam_enabled=app.config["ENABLE_WEBCAM"]
+        "index.html",
+        title=APP_TITLE,
+        source_url=SOURCE_URL,
+        models=app.config["MODELS"],
+        emotion_enabled=app.config["ENABLE_EMOTION"],
+        # Pace the live camera a little below the rate limit
+        interval_ms=math.ceil(60_000 / app.config["DETECTIONS_PER_MINUTE"] * 1.05),
     )
 
 
@@ -173,123 +203,74 @@ def health():
     return jsonify({"ok": True})
 
 
-@app.post("/api/detect-image")
-@limiter.limit("10 per minute")
-def detect_image():
-    if "image" not in request.files:
-        return jsonify({"error": "Missing form file 'image'"}), 400
+@app.post("/api/detect")
+@limiter.limit(lambda: f"{app.config['DETECTIONS_PER_MINUTE']} per minute")
+def detect():
+    """
+    Analyse one image. Boxes are [x1, y1, x2, y2] as fractions of its size.
 
-    f = request.files["image"]
-    if not f or not f.filename:
-        return jsonify({"error": "No file selected"}), 400
+    `hide` lists the areas the page must cover before showing the image.
+    """
+    upload = request.files.get("image")
+    if upload is None:
+        abort(400, description="Missing form file 'image'")
+    name = request.form.get("model", app.config["MODELS"][0])
+    if name not in app.config["MODELS"]:
+        abort(400, description="Unknown model")
+    conf = _parse_conf(request.form.get("conf", "0.4"))
+    zone = _parse_zone(request.form.get("zone"))
+    hide_faces = request.form.get("hide_faces", "true") != "false"
+    want_emotion = request.form.get("emotion") == "true"
+    if want_emotion and not app.config["ENABLE_EMOTION"]:
+        abort(400, description="Facial expressions are turned off on this server")
+    img = _decode_image(upload.read())
+    height, width = img.shape[:2]
 
-    conf = _parse_conf(request.form.get("conf", DEFAULT_CONF))
-    model_path = _parse_model(request.form.get("model", DEFAULT_MODEL))
+    def scaled(box):
+        x1, y1, x2, y2 = box
+        return [round(x1 / width, 4), round(y1 / height, 4), round(x2 / width, 4), round(y2 / height, 4)]
 
-    img = _decode_image(f.read())
+    faces = None
+    with models.lock:
+        started = time.perf_counter()
+        result = models.yolo(name)(img, conf=conf, verbose=False)[0]
+        objects, people = [], []
+        for box in result.boxes:
+            class_id, xyxy = int(box.cls[0]), box.xyxy[0].tolist()
+            is_person = class_id == PERSON
+            if is_person:
+                people.append(xyxy)
+            objects.append({
+                "label": result.names[class_id],
+                "confidence": round(float(box.conf[0]), 3),
+                "box": scaled(xyxy),
+                "in_zone": bool(is_person and zone and zone.contains_person(xyxy, width, height)),
+            })
+        # An error here fails the request, so the page never shows an image
+        # whose faces should have been hidden but were not.
+        hide = private_regions(img, people, models.faces()) if hide_faces else []
+        if want_emotion:
+            detector = models.emotion()
+            found = run_emotion_detection(img, detector) if detector else None
+            if found is None:
+                abort(503, description="Facial expression detection is not available")
+            faces = [{"box": scaled((x, y, x + w, y + h)), "emotion": label, "score": round(float(score), 3)}
+                     for x, y, w, h, label, score in found]
+        elapsed = time.perf_counter() - started
 
-    model = models.get(model_path)
-    results = model(img, conf=conf, verbose=False)
-    annotated = results[0].plot()
-
-    n_objects = int(len(results[0].boxes))
-
-    title_text = f"Objects: {n_objects}  conf>={conf:.2f}"
-    if request.form.get("emotion") == "true":
-        emotion_results = None
-        if emotion_detector is not None:
-            emotion_results = run_emotion_detection(img, emotion_detector)
-        if emotion_results is None:
-            title_text += "  Emotion: unavailable"
-        else:
-            annotated = draw_emotions(annotated, emotion_results)
-            title_text += f"  Faces: {len(emotion_results)}"
-
-    cv2.putText(
-        annotated,
-        title_text,
-        (10, 30),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.9,
-        (0, 255, 140),
-        2,
-    )
-
-    return send_file(
-        io.BytesIO(_jpg_bytes(annotated)),
-        mimetype="image/jpeg",
-        as_attachment=False,
-        download_name="detected.jpg",
-    )
-
-
-def _mjpeg_stream(source: int, model_path: str, conf: float):
-    cap = cv2.VideoCapture(source)
-    if not cap.isOpened():
-        yield b""
-        return
-
-    try:
-        model = models.get(model_path)
-        prev = time.time()
-
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-
-            now = time.time()
-            fps = 1.0 / max(now - prev, 1e-6)
-            prev = now
-
-            results = model(frame, conf=conf, verbose=False)
-            annotated = results[0].plot()
-            n_objects = int(len(results[0].boxes))
-
-            cv2.putText(
-                annotated,
-                f"FPS: {fps:.1f}   Objects: {n_objects}   conf>={conf:.2f}",
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.85,
-                (0, 255, 140),
-                2,
-            )
-
-            frame_bytes = _jpg_bytes(annotated, quality=80)
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
-            )
-    finally:
-        # Also runs when the viewer disconnects, so the camera is freed
-        cap.release()
-
-
-@app.get("/video-feed")
-@limiter.limit("10 per minute")
-def video_feed():
-    if not app.config["ENABLE_WEBCAM"]:
-        abort(403, description="The live webcam is turned off on this server")
-    model_path = _parse_model(request.args.get("model", DEFAULT_MODEL))
-    conf = _parse_conf(request.args.get("conf", DEFAULT_CONF))
-    source = _safe_int(request.args.get("source", "0"), 0)
-
-    return Response(
-        _mjpeg_stream(source=source, model_path=model_path, conf=conf),
-        mimetype="multipart/x-mixed-replace; boundary=frame",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-    )
+    return jsonify({
+        "objects": objects,
+        "people": len(people),
+        "people_in_zone": sum(o["in_zone"] for o in objects),
+        "hide": [scaled(r) for r in hide],
+        "faces": faces,
+        "ms": round(elapsed * 1000),
+    })
 
 
 if __name__ == "__main__":
-    # For evaluator demos: keep it simple and local.
-    # If you want LAN access: set HOST=0.0.0.0
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "5000"))
-    debug = _env_bool("FLASK_DEBUG", False)
-    # The webcam belongs to the server, so by default only offer it when the
-    # app is reachable from this computer alone.
-    local_only = host in {"127.0.0.1", "localhost", "::1"}
-    app.config["ENABLE_WEBCAM"] = _env_bool("ENABLE_WEBCAM", local_only)
-    app.run(host=host, port=port, debug=debug, threaded=True)
+    if host in {"127.0.0.1", "localhost", "::1"} and "DETECTIONS_PER_MINUTE" not in os.environ:
+        app.config["DETECTIONS_PER_MINUTE"] = 3000  # only this computer can connect
+    app.run(host=host, port=port, debug=_env_bool("FLASK_DEBUG", False), threaded=True)
