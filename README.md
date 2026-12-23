@@ -36,6 +36,8 @@ dlproject/
 ├── detect.py               # CLI real-time detection (webcam/video)
 ├── evaluate.py             # CLI evaluation metrics (FPS/stats)
 ├── ai_detect.py            # Advanced AI version with optional modules
+├── emotion.py              # Emotion detection shared by app.py and ai_detect.py
+├── tests/                  # Automated tests (models are faked, so they run fast)
 ├── templates/index.html    # Web UI
 ├── static/styles.css       # Web UI styling
 ├── requirements.txt        # Dependencies
@@ -105,7 +107,47 @@ python ai_detect.py
 python ai_detect.py --no-scene
 python ai_detect.py --no-emotion
 python ai_detect.py --no-pose
+python ai_detect.py --every 3      # emotion/pose on every 3rd frame
 ```
+
+YOLO runs on every frame. With `--every N`, emotion and pose run on every Nth
+frame and their last results stay on screen in between, which trades freshness
+for speed. To measure the effect on your machine, compare the average FPS of:
+
+```bash
+python ai_detect.py --source your_video.mp4 --no-scene --no-display --max-frames 200 --every 1
+python ai_detect.py --source your_video.mp4 --no-scene --no-display --max-frames 200 --every 3
+```
+
+### Tests
+```bash
+pip install pytest
+python -m pytest
+```
+
+## Security
+
+The web app treats every request as untrusted:
+
+- **Model allowlist:** YOLO weights are Python pickles, and Ultralytics can fetch
+  them from a URL, so loading a client-chosen file could run arbitrary code. Only
+  `yolov8n.pt`, `yolov8s.pt` and `yolov8m.pt` are accepted.
+- **Upload limits:** 10 MB per request and 50 megapixels per image.
+- **Input checks:** invalid values get a JSON 4xx response instead of a crash.
+
+- **Rate limits:** 10 detections and 60 page loads per minute for each visitor.
+- **Login:** set `APP_PASSWORD` to require a password (any username works).
+- **Webcam:** `/video-feed` opens the *server's* camera, so it is off unless the
+  app runs locally with `python app.py`, or `ENABLE_WEBCAM=1` is set.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `APP_PASSWORD` | empty (no login) | Password for the whole app |
+| `ENABLE_WEBCAM` | on for local runs, off when hosted | Allow the live camera stream |
+| `TRUSTED_PROXY_COUNT` | `0` | Number of reverse proxies in front of the app, so visitors are rate limited separately |
+
+When hosting the app, set `APP_PASSWORD` and serve it over HTTPS, because the
+browser sends the password with every request.
 
 ## Notes
 
@@ -132,6 +174,13 @@ python ai_detect.py --no-pose
   ```bash
   python detect.py --source 1
   ```
+
+## How It Works
+
+```text
+Video frame -> resize -> YOLOv8 (80 COCO classes) -> non-maximum suppression
+            -> draw boxes -> display with FPS counter
+```
 
 ## Tech Stack
 

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker build -t dlproject .
+
+      - name: Run the tests inside the image
+        run: docker run --rm dlproject sh -c "pip install -q pytest && python -m pytest"
+
+      - name: Check the running container with the real model
+        run: |
+          docker run -d --name web -p 7860:7860 -e APP_PASSWORD=ci-only dlproject
+          for i in $(seq 1 60); do
+            curl -fs http://localhost:7860/health && break
+            sleep 2
+          done
+          docker exec web python -c "import cv2, numpy as np; cv2.imwrite('/tmp/t.png', np.zeros((480, 640, 3), np.uint8))"
+          docker cp web:/tmp/t.png t.png
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:7860/)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -u ci:ci-only http://localhost:7860/video-feed)" = 403
+          curl -fsS -u ci:ci-only -F image=@t.png -F emotion=true -o out.jpg http://localhost:7860/api/detect-image
+          file out.jpg | grep JPEG
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs web

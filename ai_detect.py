@@ -10,6 +10,10 @@ Usage:
     python ai_detect.py --source video.mp4   # video file
     python ai_detect.py --no-emotion         # skip emotion (faster)
     python ai_detect.py --no-scene           # skip scene caption (faster)
+    python ai_detect.py --every 3            # emotion/pose on every 3rd frame (faster)
+
+Benchmark (no window, fixed number of frames):
+    python ai_detect.py --source video.mp4 --no-scene --no-display --max-frames 200 --every 1
 
 Controls while running:
     q  — quit
@@ -52,22 +56,7 @@ def _verify_torch_numpy():
 _verify_torch_numpy()
 from ultralytics import YOLO
 
-
-def _try_create_emotion_detector():
-    """FER + TensorFlow stack; only imported when emotion is enabled."""
-    try:
-        from fer import FER
-    except Exception as e:
-        print(
-            "[WARN] Emotion: FER import failed "
-            f"({e!r}). Install stack: pip install fer tensorflow"
-        )
-        return None
-    try:
-        return FER(mtcnn=True)
-    except Exception as e:
-        print(f"[WARN] Emotion: failed to load FER ({e}). Try: pip install fer tensorflow")
-        return None
+from emotion import create_emotion_detector, draw_emotions, run_emotion_detection
 
 
 class _LegacyPoseWrapper:
@@ -157,51 +146,6 @@ def _try_create_pose_estimator():
     except Exception as e:
         print(f"[WARN] Pose: MediaPipe Tasks setup failed ({e}). Use --no-pose to skip.")
         return None
-
-
-# ───────────────────────────────────────────────────────────────────────────────
-# Emotion Detection Helper
-# ───────────────────────────────────────────────────────────────────────────────
-
-EMOTION_COLORS = {
-    "happy":    (0, 220, 100),
-    "sad":      (200, 80, 80),
-    "angry":    (0, 60, 220),
-    "surprise": (0, 200, 220),
-    "fear":     (180, 0, 180),
-    "disgust":  (50, 160, 50),
-    "neutral":  (160, 160, 160),
-}
-
-def run_emotion_detection(frame, detector):
-    """
-    Detects faces and predicts emotion for each face.
-    Returns list of (x, y, w, h, emotion_label, score).
-    """
-    results = []
-    try:
-        detected = detector.detect_emotions(frame)
-        for face in detected:
-            box = face["box"]          # [x, y, w, h]
-            emotions = face["emotions"]
-            top_emotion = max(emotions, key=emotions.get)
-            score = emotions[top_emotion]
-            results.append((box[0], box[1], box[2], box[3], top_emotion, score))
-    except Exception:
-        pass
-    return results
-
-
-def draw_emotions(frame, emotion_results):
-    """Draw emotion labels and bounding boxes on frame."""
-    for (x, y, w, h, emotion, score) in emotion_results:
-        color = EMOTION_COLORS.get(emotion, (200, 200, 200))
-        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
-        label = f"{emotion} ({score:.0%})"
-        cv2.rectangle(frame, (x, y - 26), (x + len(label) * 11, y), color, -1)
-        cv2.putText(frame, label, (x + 4, y - 7),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-    return frame
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -370,7 +314,16 @@ def draw_hud(frame, fps, n_objects, n_faces, pose_active):
 # ───────────────────────────────────────────────────────────────────────────────
 
 def run(source=0, model_path="yolov8n.pt", conf=0.4,
-        use_emotion=True, use_pose=True, use_scene=True, save=False):
+        use_emotion=True, use_pose=True, use_scene=True, save=False,
+        every=1, display=True, max_frames=None):
+    """
+    Run the pipeline until the source ends, 'q' is pressed or max_frames is hit.
+
+    YOLO runs on every frame. Emotion and pose run on every `every`-th frame,
+    and their last results are redrawn on the frames in between.
+    """
+    if every < 1:
+        raise ValueError("every must be at least 1")
 
     # ── Load YOLOv8 ────────────────────────────────────────────────────────────
     print("[INFO] Loading YOLOv8...")
@@ -380,7 +333,7 @@ def run(source=0, model_path="yolov8n.pt", conf=0.4,
     emotion_detector = None
     if use_emotion:
         print("[INFO] Loading emotion detector...")
-        emotion_detector = _try_create_emotion_detector()
+        emotion_detector = create_emotion_detector()
         if emotion_detector is not None:
             print("[INFO] Emotion detector ready.")
 
@@ -421,11 +374,17 @@ def run(source=0, model_path="yolov8n.pt", conf=0.4,
 
     prev_time   = time.time()
     frame_count = 0
+    start_time  = prev_time
 
-    while True:
+    # Latest emotion/pose results, reused on skipped frames
+    emotion_results = []
+    pose_out        = None
+
+    while max_frames is None or frame_count < max_frames:
         ret, frame = cap.read()
         if not ret:
             break
+        run_slow_models = frame_count % every == 0
         frame_count += 1
 
         # ── 1. YOLO Detection ──────────────────────────────────────────────────
@@ -434,17 +393,22 @@ def run(source=0, model_path="yolov8n.pt", conf=0.4,
         n_objects    = len(yolo_results[0].boxes)
 
         # ── 2. Emotion Detection ───────────────────────────────────────────────
-        n_faces = 0
         if emotion_detector is not None:
-            emotion_results = run_emotion_detection(frame, emotion_detector)
-            n_faces         = len(emotion_results)
-            annotated       = draw_emotions(annotated, emotion_results)
+            if run_slow_models:
+                emotion_results = run_emotion_detection(frame, emotion_detector)
+                if emotion_results is None:
+                    print("[WARN] Emotion detection failed (see error above); turning it off.")
+                    emotion_detector = None
+                    emotion_results  = []
+            annotated = draw_emotions(annotated, emotion_results)
+        n_faces = len(emotion_results)
 
         # ── 3. Pose Estimation ─────────────────────────────────────────────────
         if pose_estimator is not None:
-            rgb_frame  = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            pose_out   = pose_estimator.process(rgb_frame)
-            annotated  = draw_pose(annotated, pose_out, h, w)
+            if run_slow_models:
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                pose_out  = pose_estimator.process(rgb_frame)
+            annotated = draw_pose(annotated, pose_out, h, w)
 
         # ── 4. Scene Description (background) ─────────────────────────────────
         if scene_describer is not None:
@@ -460,11 +424,13 @@ def run(source=0, model_path="yolov8n.pt", conf=0.4,
                              pose_estimator is not None)
 
         # ── 6. Display ─────────────────────────────────────────────────────────
-        cv2.imshow("AI Detection  (q=quit  s=screenshot  d=caption refresh)", annotated)
-
         if writer:
             writer.write(annotated)
 
+        if not display:
+            continue
+
+        cv2.imshow("AI Detection  (q=quit  s=screenshot  d=caption refresh)", annotated)
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"):
             break
@@ -476,6 +442,8 @@ def run(source=0, model_path="yolov8n.pt", conf=0.4,
             scene_describer.force_refresh()
             print("[INFO] Caption refresh triggered.")
 
+    elapsed = time.time() - start_time
+
     # ── Cleanup ─────────────────────────────────────────────────────────────────
     cap.release()
     if writer:
@@ -484,8 +452,11 @@ def run(source=0, model_path="yolov8n.pt", conf=0.4,
         scene_describer.stop()
     if pose_estimator:
         pose_estimator.close()
-    cv2.destroyAllWindows()
-    print(f"[INFO] Done. {frame_count} frames processed.")
+    if display:
+        cv2.destroyAllWindows()
+    avg_fps = frame_count / elapsed if elapsed > 0 else 0.0
+    print(f"[INFO] Done. {frame_count} frames in {elapsed:.1f}s (average {avg_fps:.2f} FPS).")
+    return avg_fps
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────────
@@ -498,7 +469,13 @@ if __name__ == "__main__":
     parser.add_argument("--no-pose",    action="store_true",  help="Disable pose estimation")
     parser.add_argument("--no-scene",   action="store_true",  help="Disable scene description")
     parser.add_argument("--save",       action="store_true",  help="Save output video")
+    parser.add_argument("--every",      type=int, default=1, metavar="N",
+                        help="Run emotion and pose on every Nth frame (default: 1)")
+    parser.add_argument("--no-display", action="store_true",  help="Do not open a window")
+    parser.add_argument("--max-frames", type=int, default=None, help="Stop after this many frames")
     args = parser.parse_args()
+    if args.every < 1:
+        parser.error("--every must be at least 1")
 
     run(
         source      = args.source,
@@ -508,4 +485,7 @@ if __name__ == "__main__":
         use_pose    = not args.no_pose,
         use_scene   = not args.no_scene,
         save        = args.save,
+        every       = args.every,
+        display     = not args.no_display,
+        max_frames  = args.max_frames,
     )
