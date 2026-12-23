@@ -1,11 +1,12 @@
-FROM python:3.10-slim
+FROM python:3.13-slim
 
-# Libraries needed by OpenCV and MediaPipe
+# Libraries needed by OpenCV and MediaPipe (which loads PortAudio even for images)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libegl1 \
     libgles2 \
     libglib2.0-0 \
+    libportaudio2 \
     && rm -rf /var/lib/apt/lists/*
 
 # Hugging Face Spaces runs containers as user 1000

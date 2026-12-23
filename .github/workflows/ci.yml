@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash # also makes a step fail when a command before a pipe fails
+
 jobs:
   docker:
     runs-on: ubuntu-latest
@@ -17,10 +21,10 @@ jobs:
           persist-credentials: false
 
       - name: Build the image
-        run: docker build -t dlproject .
+        run: docker build --progress=plain -t dlproject . 2>&1 | tee ci.log
 
       - name: Run the tests inside the image
-        run: docker run --rm dlproject sh -c "pip install -q pytest && python -m pytest"
+        run: docker run --rm dlproject sh -c "pip install -q pytest && python -m pytest" 2>&1 | tee ci.log
 
       - name: Check the running container with the real models
         run: |
@@ -57,8 +61,10 @@ jobs:
           assert result["people"] == result["people_in_zone"] == 2
           assert len(result["hide"]) >= 2
           EOF
-          docker exec -i web python - < check.py
+          docker exec -i web python - < check.py 2>&1 | tee ci.log
 
-      - name: Show container logs on failure
+      - name: Show the error on the run summary
         if: failure()
-        run: docker logs web
+        run: |
+          docker logs web 2>&1 | tail -n 15 >> ci.log || true
+          echo "::error::$(tail -n 40 ci.log | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"

@@ -10,6 +10,8 @@ matplotlib>=3.7.0
 
 
 fer>=22.5.1
+# fer imports pkg_resources, which newer setuptools releases removed
+setuptools>=77.0.3,<81
 mediapipe>=0.10.0
 transformers>=4.35.0
 Pillow>=10.0.0

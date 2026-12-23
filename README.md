@@ -24,7 +24,7 @@ Faces are hidden in the web app by default, and in the desktop pipeline with
 
 ## Quick start
 
-Needs Python 3.10 or newer. No GPU required.
+Needs Python 3.12 or newer (tested on 3.13). No GPU required.
 
 ```bash
 python -m venv venv
