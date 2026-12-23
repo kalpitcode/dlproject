@@ -10,3 +10,5 @@ __pycache__/
 *.png
 *.mp4
 
+# local copy of the BLIP caption model (about 1 GB)
+/Salesforce/
